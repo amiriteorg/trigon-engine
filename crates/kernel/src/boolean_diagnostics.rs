@@ -80,7 +80,7 @@ pub struct BooleanDiagnostics {
     /// Why candidates of the retries that led to the result were discarded before they were
     /// measured (#3020: a coarse candidate whose edges run far outside the operands, which
     /// meshing never finished). Left out of the report when there are none.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<String>,
 }
 
@@ -303,5 +303,24 @@ mod tests {
         assert!(report.truncated);
         assert!(report.events.iter().all(|event| event.strategy == BooleanStrategy::PlanarFallback));
         assert!(report.warning().unwrap().contains("capped"));
+    }
+}
+
+#[cfg(test)]
+mod round_trip_tests {
+    use super::*;
+
+    /// Diagnostics written into a design file's model cache read back the same: with no
+    /// rejected candidates the list is left out, and reading must not require it, or the
+    /// file's whole model is thrown away and the design evaluated again on every open.
+    #[test]
+    fn diagnostics_without_rejections_read_back() {
+        let mut d = BooleanDiagnostics::default();
+        d.push(BooleanFallback { translation_mm: 2.7e-4, rotation_rad: 2e-6, ..BooleanFallback::new(BooleanStrategy::ToolNudge) });
+        let json = serde_json::to_value(&d).unwrap();
+        assert!(json.get("rejected").is_none(), "an empty list is left out");
+        assert_eq!(serde_json::from_value::<BooleanDiagnostics>(json).unwrap(), d);
+        d.push_rejected("coarse candidate".into());
+        assert_eq!(serde_json::from_value::<BooleanDiagnostics>(serde_json::to_value(&d).unwrap()).unwrap(), d);
     }
 }
