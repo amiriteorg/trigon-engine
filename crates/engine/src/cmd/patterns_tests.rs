@@ -604,3 +604,31 @@ fn copies_of_a_join_that_merged_its_targets_join_the_merged_body() {
         assert!(rel(volume(&mut s), v0 + n * (v1 - v0)) < 1e-3, "{id}: {} vs {}", volume(&mut s), v0 + n * (v1 - v0));
     }
 }
+
+/// A circular pattern of 36 slots cut into a ring, the lens focus ring's grooves: the copies are
+/// apart, so they are cut as one compound. The ring loses exactly 36 slots, and the pattern is
+/// one boolean, not 36 (which took a second each on a ring with many faces).
+#[test]
+fn a_ring_of_patterned_slots_is_cut_at_once() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 34, "height": 20, "base": [0, 0, 0], "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 20, "base": [0, 0, 0], "operation": "cut", "targets": ["Ring"]}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.box", json!({"length": 4, "width": 1.5, "height": 10, "center": [34, 0, 10], "operation": "cut", "targets": ["Ring"], "name": "Slot"}));
+    let started = std::time::Instant::now();
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Slot"], "axis": "Z", "count": 36}));
+    let took = started.elapsed();
+    // A slot reaches 2 mm into the wall (from x = 32 to the outer arc r = 34) over 1.5 × 10:
+    // 10 ∫ (√(34² − y²) − 32) dy for |y| ≤ 0.75. Volumes are measured on a tessellation, so 1%.
+    let n = 2000;
+    let one: f64 = (0..n)
+        .map(|i| {
+            let y = -0.75 + 1.5 * (i as f64 + 0.5) / n as f64;
+            ((34.0f64 * 34.0 - y * y).sqrt() - 32.0) * 1.5 / n as f64
+        })
+        .sum::<f64>()
+        * 10.0;
+    let after = volume(&mut s);
+    assert!(rel(before - after, 36.0 * one) < 0.01, "36 slots removed {} mm³, exactly {}", before - after, 36.0 * one);
+    eprintln!("36-slot circular pattern evaluated in {took:?}");
+}

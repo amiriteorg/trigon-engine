@@ -2417,12 +2417,26 @@ fn apply_traced(state: &mut ModelState, f: &Feature, tools: Vec<Traced>, op: Ope
     }
     // Batching solid targets must preserve Join's absorption order,
     // sheet material tracking and the separate bodies of a New Body extrusion.
+    // A pattern's cuts are batched too (any solid proven apart, not only extrusions): one
+    // boolean for all of them instead of one each, with the body re-meshed after every one.
+    // Not its joins: a batched join can merge bodies the one-at-a-time joins keep apart.
+    let batchable = match f.kind {
+        FeatureKind::Extrude { .. } => Some(false),
+        FeatureKind::Pattern { .. } if op == Operation::Cut => Some(true),
+        _ => None,
+    };
     if tools.len() > 1
-        && matches!(f.kind, FeatureKind::Extrude { .. })
+        && let Some(any_solid) = batchable
         && matches!(op, Operation::Join | Operation::Cut)
         && !target_idx.is_empty()
         && target_idx.iter().all(|i| state.bodies.get(*i).is_some_and(|b| !b.body.is_mesh() && !state.sheets.iter().any(|s| s.body == b.name)))
-        && let Ok(Some(compound)) = kernel::compound_disjoint_extrusions(&tools.iter().map(|tool| tool.body.clone()).collect::<Vec<_>>())
+        && let Ok(Some(compound)) = {
+            let bodies = tools.iter().map(|tool| tool.body.clone()).collect::<Vec<_>>();
+            match kernel::compound_disjoint_extrusions(&bodies) {
+                Ok(None) if any_solid => kernel::compound_disjoint_bodies(&bodies),
+                other => other,
+            }
+        }
     {
         let target = if target_idx.len() == 1 {
             target_idx.first().copied()

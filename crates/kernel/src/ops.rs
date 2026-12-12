@@ -172,6 +172,73 @@ pub fn compound_disjoint_extrusions(tools: &[Body]) -> Result<Option<Body>> {
     })
 }
 
+/// A compound of solids that are proven apart, for one boolean in place of one per tool (a
+/// pattern's copies). Unlike [`compound_disjoint_extrusions`] any solid qualifies: each is
+/// tessellated within a tolerance `tol` of its surface (refined, so curved faces too), and two
+/// are apart when an axis separates their points by more than both tolerances and a gap. The
+/// axes tried are the world axes and the line between their centres; anything unproven is
+/// `None`, and the caller keeps its tool-by-tool path.
+pub fn compound_disjoint_bodies(tools: &[Body]) -> Result<Option<Body>> {
+    if tools.len() < 2 || tools.len() > 1024 || tools.iter().any(Body::is_mesh) {
+        return Ok(None);
+    }
+    guard("compound disjoint tools", || {
+        // Each tool: its points, the tolerance they keep to its surface, and their centre.
+        let mut clouds: Vec<(Vec<Vec3>, f64, Vec3)> = Vec::with_capacity(tools.len());
+        let mut remaining = 4_000_000usize;
+        for tool in tools {
+            let size = tool.size();
+            if !(size.is_finite() && size > 0.0) {
+                return Ok(None);
+            }
+            let tol = (size * 1e-3).max(1e-6);
+            let points = tool.tessellate_with(tol, true)?.positions;
+            let Some(left) = remaining.checked_sub(points.len()) else { return Ok(None) };
+            remaining = left;
+            if points.is_empty() {
+                return Ok(None);
+            }
+            let centre = points.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / points.len() as f64);
+            clouds.push((points, tol, centre));
+        }
+        let mut remaining_pairs = 16_000_000usize;
+        for (i, (a, ta, ca)) in clouds.iter().enumerate() {
+            for (b, tb, cb) in clouds.iter().skip(i + 1) {
+                let Some(left) = remaining_pairs.checked_sub(a.len() + b.len()) else { return Ok(None) };
+                remaining_pairs = left;
+                let gap = ta + tb + (ta.max(*tb) * 1e-3);
+                let range = |points: &[Vec3], axis: Vec3| {
+                    points.iter().map(|p| p.dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+                };
+                let axes = [Some(Vec3::X), Some(Vec3::Y), Some(Vec3::Z), (*cb - *ca).normalized()];
+                let apart = axes.into_iter().flatten().any(|axis| {
+                    let (x, y) = (range(a, axis), range(b, axis));
+                    x.1 + gap < y.0 || y.1 + gap < x.0
+                });
+                if !apart {
+                    return Ok(None);
+                }
+            }
+        }
+        let operands: Vec<_> = tools.iter().collect();
+        let shells = tools.iter().flat_map(|tool| tool.solid.boundaries().clone()).collect();
+        let solid = Solid::try_new(shells).map_err(|error| KernelError::Failed(format!("tool compound: {error}")))?;
+        let faces = tools
+            .iter()
+            .enumerate()
+            .flat_map(|(operand, tool)| (0..tool.face_count()).map(move |face| record::from_face(operand, face, crate::history::Change::Kept)))
+            .collect();
+        let mut edges = HashMap::new();
+        for (operand, tool) in tools.iter().enumerate() {
+            edges.extend(record::edge_origins(&tool.solid, operand));
+        }
+        record::build(solid, &record::counts(&operands), Some(faces), Some(&edges)).map(|mut body| {
+            body.regularization_protected = tools.iter().any(|tool| tool.regularization_protected);
+            Some(body)
+        })
+    })
+}
+
 /// Whether a union can sew two matching planar faces without intersecting them.
 /// Callers can retain the exact touching tool instead of extending it into material.
 pub fn can_join_touching_faces(a: &Body, b: &Body) -> bool {
@@ -651,6 +718,34 @@ mod shortcut_tests {
         }
         let unsupported = [crate::sphere(Vec3::ZERO, 1.0).unwrap(), crate::sphere(Vec3::new(10.0, 0.0, 0.0), 1.0).unwrap()];
         assert!(compound_disjoint_extrusions(&unsupported).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_ring_of_rotated_tools_is_one_compound() {
+        // 24 slots round a ring, as a circular pattern makes them: rotated, close, never touching.
+        let slot = crate::box_solid(Vec3::new(33.0, -0.75, 0.0), Vec3::new(35.4, 0.75, 20.0)).unwrap();
+        let tools: Vec<Body> = (0..24)
+            .map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / 24.0;
+                let (c, s) = (a.cos(), a.sin());
+                transform_matrix(&slot, [[c, -s, 0., 0.], [s, c, 0., 0.], [0., 0., 1., 0.], [0., 0., 0., 1.]]).unwrap()
+            })
+            .collect();
+        let compound = compound_disjoint_bodies(&tools).unwrap().unwrap();
+        assert_eq!(compound.shell_count(), 24);
+        assert!((crate::measure(&compound).unwrap().volume - 24.0 * 2.4 * 1.5 * 20.0).abs() < 1e-6);
+        assert!(compound.validity().is_empty());
+    }
+
+    #[test]
+    fn curved_tools_are_apart_only_beyond_their_tolerance() {
+        let sphere = |x: f64| crate::sphere(Vec3::new(x, 0.0, 0.0), 1.0).unwrap();
+        assert!(compound_disjoint_bodies(&[sphere(0.0), sphere(2.5)]).unwrap().is_some(), "half a radius apart");
+        // Touching, overlapping, and nearer than the tessellation can prove: not batched.
+        for x in [2.0, 1.5, 2.000_5] {
+            assert!(compound_disjoint_bodies(&[sphere(0.0), sphere(x)]).unwrap().is_none(), "spheres {x} apart");
+        }
+        assert!(compound_disjoint_bodies(&[sphere(0.0)]).unwrap().is_none(), "one tool needs no compound");
     }
 
     #[test]
