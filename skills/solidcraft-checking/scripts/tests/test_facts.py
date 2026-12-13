@@ -59,20 +59,31 @@ def holes(count: str) -> list:
 
 # Traps
 
-def test_a_dimension_driven_to_zero_can_break_the_next_change():
-    with pytest.raises(SolidCraftError, match="would conflict"):
-        execute([
-            cmd("parameters.add", name="y", expression="5 mm"),
-            cmd("sketch.create", plane="XY", name="Pin sketch"),
-            cmd("sketch.circle.center", center=[-10, -5], radius=2),
-            cmd("sketch.dimension", entities=["origin", "c1.center"], type="horizontal", value="10 mm"),
-            cmd("sketch.dimension", entities=["origin", "c1.center"], type="vertical", value="y"),
-            cmd("sketch.dimension", entities=["c1"], type="radius", value="2 mm"),
-            cmd("sketch.finish"),
-            cmd("solid.extrude", sketch="Pin sketch", distance="1 mm"),
-            cmd("parameters.change", name="y", expression="0 mm"),
-            cmd("parameters.change", name="y", expression="5 mm"),
-        ])
+def pin_centre(kind: str, *values: str) -> tuple:
+    """The centre of a pin drawn at (0, -5) and held at `d` from the origin by a `kind` dimension,
+    after `d` takes each of `values`."""
+    body = execute([
+        cmd("parameters.add", name="d", expression="5 mm"),
+        cmd("sketch.create", plane="XY", name="Pin sketch"),
+        cmd("sketch.circle.center", center=[0, -5], radius=2),
+        cmd("sketch.constraint.horizontal_vertical", points=["origin", "c1.center"], mode="vertical"),
+        cmd("sketch.dimension", entities=["origin", "c1.center"], type=kind, value="d"),
+        cmd("sketch.dimension", entities=["c1"], type="radius", value="2 mm"),
+        cmd("sketch.finish"),
+        cmd("solid.extrude", sketch="Pin sketch", distance="1 mm"),
+        *[cmd("parameters.change", name="d", expression=v) for v in values],
+    ])["bodies"][0]
+    return tuple((body["bbox"]["min"][i] + body["bbox"]["max"][i]) / 2 for i in (0, 1))
+
+
+def test_a_vertical_dimension_driven_to_zero_comes_back_on_its_side():
+    assert pin_centre("vertical", "0 mm") == pytest.approx((0, 0), abs=1e-3)
+    assert pin_centre("vertical", "0 mm", "5 mm") == pytest.approx((0, -5), abs=1e-3)
+
+
+def test_a_distance_held_plumb_driven_to_zero_comes_back_on_its_side():
+    assert pin_centre("distance", "0 mm") == pytest.approx((0, 0), abs=1e-3)
+    assert pin_centre("distance", "0 mm", "5 mm") == pytest.approx((0, -5), abs=1e-3)
 
 
 def slot_centre(*changes: list) -> float:
@@ -121,18 +132,12 @@ def centred_row(position: list) -> list:
     ]
 
 
-def test_a_position_measured_from_an_anchor_point_survives_reaching_zero():
-    with pytest.raises(SolidCraftError, match="would conflict"):
-        execute(centred_row([
-            cmd("sketch.dimension", entities=["origin", "c1.center"], type="horizontal", value="(n - 1) / 2 * 10 mm"),
-        ]))
+def test_a_centred_row_measured_from_the_origin_survives_reaching_zero():
     body = execute(centred_row([
-        cmd("sketch.point", point=[-100, 0]),
-        cmd("sketch.dimension", entities=["origin", "p1"], type="horizontal", value="100 mm"),
-        cmd("sketch.constraint.horizontal_vertical", points=["origin", "p1"], mode="horizontal"),
-        cmd("sketch.dimension", entities=["p1", "c1.center"], type="horizontal", value="100 mm - (n - 1) / 2 * 10 mm"),
+        cmd("sketch.dimension", entities=["origin", "c1.center"], type="horizontal", value="(n - 1) / 2 * 10 mm"),
     ]))["bodies"][0]
     assert body["volume_mm3"] == pytest.approx(100 * 40 * 4 - 3 * pi * 4, rel=2e-4)
+    assert body["center_of_mass"][0] == pytest.approx(0, abs=1e-3)
 
 
 def test_pattern_counts_run_from_1_to_1000_and_a_range_rule_does_not_stop_0():
@@ -147,15 +152,19 @@ def test_pattern_counts_run_from_1_to_1000_and_a_range_rule_does_not_stop_0():
         ])
 
 
-def test_a_fractional_count_rounds_to_the_nearest_whole_number():
-    def copies(n):
+def test_a_fractional_count_is_refused_unless_explicitly_rounded():
+    def copies(n, count="n"):
         return len(execute([
             cmd("parameters.add", name="n", expression=n, unit=""),
             cmd("solid.cylinder", diameter="2 mm", height="2 mm", operation="new", body_name="Pin", name="Pin"),
-            cmd("solid.pattern.rectangular", bodies=["Pin"], dir1=[1, 0, 0], count1="n", spacing1="10 mm"),
+            cmd("solid.pattern.rectangular", bodies=["Pin"], dir1=[1, 0, 0], count1=count, spacing1="10 mm"),
         ])["bodies"])
 
-    assert (copies("6.4"), copies("6.5")) == (6, 7)
+    assert copies("6") == 6
+    for n, rounded in (("6.4", 6), ("6.5", 7)):
+        with pytest.raises(SolidCraftError, match="a count must be a whole number"):
+            copies(n)
+        assert copies(n, "round(n)") == rounded
 
 
 HEXAGON = [
@@ -166,8 +175,8 @@ HEXAGON = [
 ]
 
 
-def test_a_circumscribed_polygon_needs_the_polygon_constraint():
-    assert sketch_dof(HEXAGON) == 1
+def test_a_circumscribed_polygon_is_regular_without_an_extra_polygon_constraint():
+    assert sketch_dof(HEXAGON) == 0
     assert sketch_dof([*HEXAGON, cmd("sketch.constraint.polygon", lines=[f"l{i}" for i in range(1, 7)])]) == 0
 
 
@@ -207,7 +216,7 @@ def test_centre_of_mass_and_bounding_box_measure_within_5e_5_of_the_part_size():
     assert abs(body["center_of_mass"][1] - 4 * radius / (3 * pi)) < 5e-5 * size
 
 
-def test_expressions_have_no_conditionals_and_sign_of_zero_is_one():
+def test_expressions_have_no_conditionals_and_sign_of_zero_is_zero():
     def evaluate(expression):
         done = subprocess.run(
             ["solidcraft-cli", "exec", "expr.evaluate", json.dumps({"expression": expression, "kind": "unitless"})],
@@ -216,8 +225,10 @@ def test_expressions_have_no_conditionals_and_sign_of_zero_is_one():
         return json.loads(done.stdout)
 
     assert not evaluate("if(1 > 0, 1, 2)")["ok"]
-    assert evaluate("sign(0)")["value"] == 1
+    assert evaluate("sign(0)")["value"] == 0
+    assert evaluate("sign(-0)")["value"] == 0
     assert evaluate("sign(-3)")["value"] == -1
+    assert evaluate("sign(3)")["value"] == 1
     assert evaluate("log(100)")["value"] == 2
     with pytest.raises(SolidCraftError, match="got an angle"):
         execute([cmd("parameters.add", name="a", expression="atan(1)", unit="")])
@@ -225,13 +236,6 @@ def test_expressions_have_no_conditionals_and_sign_of_zero_is_one():
 
 def test_a_point_created_on_the_origin_snaps_to_it():
     assert sketch_dof([cmd("sketch.create", plane="XY"), cmd("sketch.circle.center", center=[0, 0], radius=5)]) == 1
-
-
-def test_symmetric_rectangle_sides_conflict_and_corners_do_not():
-    rectangle = [cmd("sketch.create", plane="XY"), cmd("sketch.rectangle.two_point", p0=[-10, 2], p1=[10, 8])]
-    with pytest.raises(SolidCraftError, match="conflicts"):
-        execute([*rectangle, cmd("sketch.constraint.symmetry", a="l4", b="l2", line="y")])
-    execute([*rectangle, cmd("sketch.constraint.symmetry", a="p1", b="p2", line="y")])
 
 
 def test_a_repeated_body_name_is_renamed_and_targets_reach_the_first_body():
@@ -326,6 +330,59 @@ def test_a_slot_along_y_takes_a_horizontal_dimension_on_its_second_arc():
         execute(slot_along_y(cmd("sketch.dimension", entities=["origin", "a2.center"], type="vertical", value="33 mm")))
     assert sketch_dof(slot_along_y(
         cmd("sketch.dimension", entities=["origin", "a2.center"], type="horizontal", value="10 mm"))) == 0
+
+
+def test_slot_ids_count_on_from_the_curves_before_it():
+    created = run_commands([
+        cmd("sketch.create", plane="XY"),
+        cmd("sketch.rectangle.two_point", p0=[-30, -20], p1=[30, 20]),
+        cmd("sketch.slot.overall", p0=[-10, 0], p1=[10, 0], width=4),
+    ])[-2]["created"]
+    assert created["curves"] == ["l5", "a1", "l6", "a2"]
+    assert created["points"] == ["p5", "p6", "p7", "p8", "a1.center", "a2.center"]
+
+
+def test_two_concentric_circles_extrude_as_a_ring():
+    body = execute([
+        cmd("sketch.create", plane="XY"),
+        cmd("sketch.circle.center", center=[0, 0], radius=10),
+        cmd("sketch.circle.center", center=[0, 0], radius=6),
+        cmd("sketch.finish"),
+        cmd("solid.extrude", distance="5 mm"),
+    ])["bodies"][0]
+    assert body["volume_mm3"] == pytest.approx(pi * (10 ** 2 - 6 ** 2) * 5, rel=2e-4)
+
+
+CUBE = cmd("solid.box", length=40, width=40, height=10, center=[0, 0, 5], body_name="B")
+
+
+def test_an_edge_pick_far_from_every_edge_is_refused():
+    with pytest.raises(SolidCraftError, match="nearest edge is 15.000 mm away"):
+        execute([CUBE, cmd("solid.fillet", edges=[[20, 20, 25]], radius=1)])
+
+
+@pytest.mark.parametrize("offset", ["0 mm", "-5 mm"])
+def test_a_hole_sketch_under_the_part_drills_up_into_it(offset):
+    body = execute([
+        CUBE,
+        cmd("sketch.create", plane="XY", offset=offset, name="Hole sketch"),
+        cmd("sketch.point", point=[0, 0]),
+        cmd("sketch.finish"),
+        cmd("solid.hole", sketch="Hole sketch", diameter=6, depth=4),
+    ])["bodies"][0]
+    assert body["volume_mm3"] == pytest.approx(40 * 40 * 10 - pi * 9 * 4, rel=2e-4)
+    assert body["center_of_mass"][2] > 5
+
+
+def test_a_fillet_between_curved_faces_stops_the_shell():
+    neck = [
+        cmd("solid.cylinder", radius=8, height=20, body_name="C"),
+        cmd("solid.sphere", radius=15, center=[0, 0, 30], operation="join", targets=["C"]),
+    ]
+    shell = cmd("solid.shell", faces=[[0, 0, 0]], thickness=1.5)
+    with pytest.raises(SolidCraftError, match="offset: only bodies with planes"):
+        execute([*neck, cmd("solid.fillet", edges=[[8, 0, 30 - (15 ** 2 - 8 ** 2) ** 0.5]], radius=2), shell])
+    execute([*neck, shell])
 
 
 OPEN_BOX = [

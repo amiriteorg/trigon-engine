@@ -24,6 +24,12 @@ fn square_on_a_block() -> Harness {
     h.app.finish_sketch();
     h.app.start("solid.extrude");
     h.frames(2);
+    // The window's own operation check would hand OK its Join already evaluated (#6901): these
+    // tests are about OK computing it.
+    if let Some(d) = h.app.dialog.as_mut() {
+        d.op_auto.manual = true;
+    }
+    h.app.op_check = Default::default();
     h
 }
 
@@ -39,43 +45,216 @@ fn until_applied(h: &mut Harness) {
     h.frames(1);
 }
 
+/// An evaluated result held behind a channel, so widget assertions do not race the worker.
+fn hold_result(h: &mut Harness, different_commands: bool) -> std::sync::mpsc::Sender<Result<solidcraft_engine::ComputedCommands, String>> {
+    let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let (finish, done) = std::sync::mpsc::channel();
+    h.app.applying = Some(crate::dialogs::Applying {
+        done,
+        ready: None,
+        seen: true,
+        started: crate::now_ms(),
+        cmds: if different_commands { Vec::new() } else { cmds },
+        progress: Default::default(),
+        quality: Default::default(),
+    });
+    finish
+}
+
+fn result(h: &Harness) -> Result<solidcraft_engine::ComputedCommands, String> {
+    let dialog = h.app.dialog.as_ref().unwrap();
+    let commands = crate::dialogs::apply_commands(&h.app, dialog).unwrap();
+    match &h.app.editing_state {
+        Some(state) => h.app.session.scratch().compute_editor_commands(&commands, &state.source, state.original.scratch()),
+        None => h.app.session.scratch().compute_commands(&commands, dialog.editing.map(|(_, marker)| marker)),
+    }
+    .map_err(|e| e.to_string())
+}
+
 #[test]
 fn ok_computes_off_the_window_thread_saying_so_then_applies() {
     let mut h = square_on_a_block();
-    h.app.apply_off_thread = Some(Duration::ZERO);
-    // The evaluation is held until the dialog has been seen saying so (it is in the cache all
-    // the same), so no frame can apply it before the checks below.
-    let (finish, gate) = std::sync::mpsc::channel();
-    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
-    h.step(&json!({"key": "Enter"})).unwrap();
-    assert!(h.app.applying.is_some() && h.app.dialog.is_some(), "computing, the dialog open");
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
     h.frames(1);
-    assert!(h.widget("Computing… 0 s").is_some(), "the dialog says it computes");
-    // Enter again does not start it twice.
+    assert!(h.widget("Computing\u{2026} 0 s").is_some(), "the dialog says it computes");
     h.step(&json!({"key": "Enter"})).unwrap();
-    finish.send(()).unwrap();
-    until_applied(&mut h);
-    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    finish.send(prepared).ok().unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_applied(&mut h));
+    assert_eq!(window.features(), (0, 0), "adoption does not evaluate the model");
+    assert!(h.app.dialog.is_none());
     h.step(&json!({"expect": {"bodies": 1, "volume": 13000}})).unwrap();
-    assert_eq!(h.app.session.doc.features.len(), 4, "one extrude added");
+    assert_eq!(h.app.session.doc.features.len(), 4);
 }
 
 #[test]
 fn cancel_while_computing_applies_nothing() {
     let mut h = square_on_a_block();
-    h.app.apply_off_thread = Some(Duration::ZERO);
-    // Held, as the preview's evaluation is in the cache and would otherwise be in before OK's
-    // wait is over, applying at once.
-    let (finish, gate) = std::sync::mpsc::channel();
-    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let prepared = result(&h);
     let features = h.app.session.doc.features.len();
-    h.step(&json!({"key": "Enter"})).unwrap();
-    assert!(h.app.applying.is_some());
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
     h.step(&json!({"key": "Escape"})).unwrap();
     assert!(h.app.applying.is_none() && h.app.dialog.is_none());
-    finish.send(()).unwrap();
+    assert!(progress.is_cancelled());
+    assert!(finish.send(prepared).is_err());
     h.frames(5);
     assert_eq!(h.app.session.doc.features.len(), features);
+}
+
+#[test]
+fn applying_a_rectangular_hole_pattern_after_skipping_a_copy_finishes_on_the_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length":90,"width":60,"height":8,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.hole", json!({"position":[10,10,8],"diameter":8,"depth":8,"name":"Seed hole"})).unwrap();
+    h.app
+        .run(
+            "solid.pattern.rectangular",
+            json!({"features":["Seed hole"],"dir1":[1,0,0],"count1":3,"spacing1":20,"dir2":[0,1,0],"count2":2,"spacing2":20,"name":"Grid"}),
+        )
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature":"Grid"}));
+    h.call("ui.view", json!({"view":"top"}));
+    h.call("ui.camera", json!({"target":[49,30,0],"distance":185}));
+    h.frames(4);
+    h.step(&json!({"click":{"handle":"dialog:section:Direction 2"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:ui.pattern_skip"}})).unwrap();
+    h.settle();
+    h.step(&json!({"click":{"handle":"pattern:instance:3"}})).unwrap();
+    let skips = crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(skips, [3]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    let faces = h.app.run("model.faces", json!({"body":"Plate"})).unwrap();
+    let bores = faces["faces"].as_array().unwrap().iter().filter(|face| face.get("cylinder").is_some_and(|c| !c.is_null())).count();
+    assert_eq!(bores, 5);
+}
+
+#[test]
+fn a_pattern_marker_cannot_change_the_copies_after_ok() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Seed"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Copies", "skip": [3]}))
+        .unwrap();
+    h.call("ui.editFeature", json!({"feature": "Copies"}));
+    h.settle();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    assert!(dialog.pattern_skip_active());
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, dialog), [3]);
+
+    let _finish = hold_result(&mut h, false);
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [3]);
+
+    h.app.applying = None;
+    crate::pattern_skip::apply_picks(&mut h.app, [2].into_iter(), true);
+    assert_eq!(crate::pattern_skip::skipped_handles(&h.app, h.app.dialog.as_ref().unwrap()), [2, 3]);
+}
+
+#[test]
+fn removing_the_edited_feature_discards_its_pending_result() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"name":"Block"})).unwrap();
+    h.call("ui.editFeature", json!({"feature":"Block"}));
+    h.frames(2);
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len());
+    h.frames(2);
+    assert!(h.app.dialog.is_none() && h.app.applying.is_none() && h.app.editing_state.is_none());
+    assert!(progress.is_cancelled());
+    assert!(finish.send(prepared).is_err(), "the removed editor cannot adopt a late result");
+    h.frames(2);
+    assert!(std::sync::Arc::ptr_eq(&document, &h.app.session.doc));
+    assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+}
+
+#[test]
+fn a_ready_transaction_waits_one_frame_before_adoption() {
+    let mut h = square_on_a_block();
+    let features = h.app.session.doc.features.len();
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.applying.as_mut().unwrap().seen = false;
+    finish.send(prepared).ok().unwrap();
+    h.frames(1);
+    assert_eq!(h.app.session.doc.features.len(), features);
+    assert!(h.app.applying.is_some());
+    until_applied(&mut h);
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+}
+
+#[test]
+fn restarting_the_same_command_discards_the_previous_dialog_job() {
+    let mut h = square_on_a_block();
+    let document = h.app.session.doc.clone();
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    h.app.start("solid.extrude");
+    assert!(h.app.applying.is_none());
+    assert!(h.app.dialog.is_some());
+    assert!(progress.is_cancelled());
+    assert!(finish.send(prepared).is_err());
+    h.frames(2);
+    assert!(std::sync::Arc::ptr_eq(&document, &h.app.session.doc));
+}
+
+#[test]
+fn switching_tabs_cancels_the_transaction_without_changing_either_document() {
+    let mut h = square_on_a_block();
+    let original = h.app.session.doc.clone();
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    let other = solidcraft_engine::Session::default();
+    let other_doc = other.doc.clone();
+    crate::documents::open_tab(&mut h.app, other).unwrap();
+    assert!(progress.is_cancelled());
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none() && h.app.editing_state.is_none());
+    h.frames(2);
+    assert!(std::sync::Arc::ptr_eq(&other_doc, &h.app.session.doc));
+    crate::documents::switch(&mut h.app, 0);
+    assert!(std::sync::Arc::ptr_eq(&original, &h.app.session.doc));
+}
+
+/// With "Keep dialogs and tools open when switching designs", a switch while OK computes still
+/// cancels the feature, but Parameters and Design Properties stay with their design, with what
+/// was typed in them: they hold no part of the feature (#26352).
+#[test]
+fn switching_tabs_while_ok_computes_keeps_parameters_and_design_properties_with_the_preference() {
+    let mut h = square_on_a_block();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    crate::params_dialog::open(&mut h.app);
+    h.app.params.as_mut().unwrap().editing.insert("width".into(), "90 mm".into());
+    crate::design_properties::open(&mut h.app);
+    *h.app.design_properties.as_mut().unwrap().fields.first_mut().unwrap() = "Typed, not saved".into();
+    crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+    assert!(progress.is_cancelled(), "the feature still computing is cancelled");
+    assert!(finish.send(prepared).is_err());
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(h.app.params.is_none() && h.app.design_properties.is_none(), "both windows stay with the first design");
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.dialog.is_none(), "the cancelled feature's dialog does not come back");
+    let held = h.app.params.as_ref().and_then(|d| d.editing.get("width")).map(String::as_str);
+    assert_eq!(held, Some("90 mm"), "Parameters is open again with its held edit");
+    let typed = h.app.design_properties.as_ref().and_then(|d| d.fields.first()).map(String::as_str);
+    assert_eq!(typed, Some("Typed, not saved"), "Design Properties is open again with what was typed");
 }
 
 /// #2929: the feature must not appear in the frame OK starts computing in. The window thread
@@ -104,38 +283,771 @@ fn the_dialog_holds_its_inputs_while_ok_computes() {
     let mut h = square_on_a_block();
     h.app.fit_view();
     h.frames(2);
-    let picked = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
-    // OK computing, until the test lets it finish.
-    let (finish, done) = std::sync::mpsc::channel();
-    let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap();
-    h.app.applying = Some(crate::dialogs::Applying::computing(done, cmds));
-    // A click on the square picked would take it out of the profiles.
+    let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
     h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
     h.frames(2);
-    assert_eq!(h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()), Some(picked), "no pick while computing");
-    finish.send(None).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked);
+    finish.send(prepared).ok().unwrap();
     until_applied(&mut h);
     assert!(h.app.dialog.is_none());
     h.step(&json!({"expect": {"bodies": 1, "volume": 13000}})).unwrap();
 }
 
-/// Inputs that changed while OK computed (nothing should change them) are computed in turn, off
-/// the window thread too, then applied: run as OK finished, they would hold the window for the
-/// whole boolean.
 #[test]
 fn inputs_changed_while_ok_computes_are_computed_off_the_thread_too() {
     let mut h = square_on_a_block();
     h.app.apply_off_thread = Some(Duration::ZERO);
     let features = h.app.session.doc.features.len();
-    // OK computing other commands than the dialog's, until the test lets it finish.
-    let (finish, done) = std::sync::mpsc::channel();
-    h.app.applying = Some(crate::dialogs::Applying::computing(done, Vec::new()));
-    finish.send(None).unwrap();
-    h.frames(1);
-    assert!(h.app.applying.is_some(), "the dialog's own commands are computing");
-    assert_eq!(h.app.session.doc.features.len(), features, "nothing applied on the window thread");
-    until_applied(&mut h);
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, true);
+    finish.send(prepared).ok().unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_applied(&mut h));
+    assert_eq!(window.features(), (0, 0));
     assert!(h.app.dialog.is_none());
     assert_eq!(h.app.session.doc.features.len(), features + 1);
     h.step(&json!({"expect": {"bodies": 1, "volume": 13000}})).unwrap();
+}
+
+#[test]
+fn changed_document_rejects_a_completed_result() {
+    let mut h = square_on_a_block();
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2})).unwrap();
+    let current = h.app.session.doc.clone();
+    finish.send(prepared).ok().unwrap();
+    until_applied(&mut h);
+    assert!(std::sync::Arc::ptr_eq(&current, &h.app.session.doc));
+    assert!(h.app.dialog.as_ref().unwrap().error.is_some());
+}
+
+#[test]
+fn hole_ok_adopts_real_cut_without_window_evaluation() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.fit_view();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start":"solid.hole"})).unwrap();
+    h.step(&json!({"click":{"world":[12,9,20]}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Diameter"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"4 mm"})).unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || {
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        until_applied(&mut h);
+    });
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(window.features(), (0, 0));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(volume < 23990.0 && volume > 23000.0, "the hole removed actual material: {volume}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.step(&json!({"expect":{"volume":24000,"bodies":1}})).unwrap();
+}
+
+fn cut_chain() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    h.app.run("solid.box", json!({"length":80,"width":50,"height":20,"body_name":"Stock"})).unwrap();
+    let mut target = 0;
+    for index in 0..6 {
+        let sketch = format!("Circle{}", index + 1);
+        h.app.run("sketch.create", json!({"plane":"XY","offset":20,"name":sketch})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[10 + 10 * index,25],"diameter":4})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let result = h
+            .app
+            .run(
+                "solid.extrude",
+                json!({"sketch":sketch,"profiles":"all","distance":6,"direction":"negative","operation":"cut","name":format!("Cut{}", index+1)}),
+            )
+            .unwrap();
+        if index == 0 {
+            target = result["feature"].as_u64().unwrap();
+        }
+    }
+    (h, target)
+}
+
+#[test]
+fn changed_first_cut_adopts_its_entire_suffix_without_window_evaluation() {
+    let (mut h, target) = cut_chain();
+    let before = h.app.run("inspect.measure", json!({})).unwrap();
+    let undo = h.app.session.undo.len();
+    h.call("ui.editFeature", json!({"feature":target}));
+    h.frames(3);
+    assert!(h.app.session.feature_edit_sketch.is_some(), "the edited Extrude keeps its input sketch visible");
+    h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"9 mm"})).unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || {
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        for _ in 0..5000 {
+            h.frames(1);
+            if h.app.dialog.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+    assert_eq!(window.features(), (0, 0), "the complete changed suffix is adopted without UI evaluation");
+    assert!(h.app.dialog.is_none(), "changed edit did not complete");
+    assert_eq!(h.app.session.feature_edit_sketch, None, "Apply clears the temporary sketch override");
+    let after = h.app.run("inspect.measure", json!({})).unwrap();
+    let before_volume = before["total"]["volume_mm3"].as_f64().unwrap();
+    let after_volume = after["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(before_volume - after_volume > 30.0, "the edit must change actual geometry: {before_volume} -> {after_volume}");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.doc.marker, None);
+    h.app.run("edit.undo", json!({})).unwrap();
+    let restored = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((restored - before_volume).abs() < 0.001);
+    h.app.run("edit.redo", json!({})).unwrap();
+    let redone = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((redone - after_volume).abs() < 0.001);
+}
+
+/// An edit in a dialog without a live preview (Offset Plane) is computed off the window thread
+/// too: OK evaluates nothing here, the features after the plane included.
+#[test]
+fn an_edit_without_a_preview_adopts_its_suffix_without_window_evaluation() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":10,"name":"Shelf"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("solid.box", json!({"corner":[5,5,20],"length":10,"width":10,"height":5,"operation":"join"})).unwrap();
+    let plane = h.app.session.doc.find_feature("Shelf").unwrap().id;
+    let undo = h.app.session.undo.len();
+    h.call("ui.editFeature", json!({"feature":plane}));
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| !d.previews()), "Offset Plane has no live preview");
+    if let Some(crate::dialogs::Kind::OffsetPlane { offset }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        *offset = "15".into();
+    }
+    // The worker's result is held until OK has been seen computing: the click settles over a few
+    // frames, and a window thread held up under load would find it in and apply it at once.
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || {
+        h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+        assert!(h.app.applying.is_some(), "computing beside the window");
+        finish.send(()).unwrap();
+        until_applied(&mut h);
+    });
+    assert_eq!(window.features(), (0, 0), "nothing evaluated on the window thread");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.marker, None);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let shelf = &h.app.session.doc.feature(plane).unwrap().kind;
+    assert!(
+        matches!(shelf, solidcraft_engine::doc::FeatureKind::ConstructionPlane { plane: solidcraft_engine::doc::PlaneRef::Offset { distance, .. } } if *distance == "15"),
+        "{shelf:?}"
+    );
+    h.step(&json!({"expect":{"bodies":1,"volume":24500}})).unwrap();
+}
+
+#[test]
+fn cancelling_an_edit_restores_pinned_geometry_without_evaluating_an_evicted_suffix() {
+    let (mut h, target) = cut_chain();
+    h.app.run("solid.box", json!({"corner":[100,0,0],"length":2,"width":2,"height":2})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let before = h.app.session.world_state().unwrap();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len());
+    let visibility = h.app.session.visibility.clone();
+    h.call("ui.editFeature", json!({"feature":target}));
+    crate::dialogs::sync_feature_edit(&mut h.app);
+    let sketch = h.app.session.feature_edit_sketch.expect("edited Extrude exposes its sketch");
+    assert!(solidcraft_engine::view::sketch_shown(&h.app.session, sketch));
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    *h.app.session.model.cache.lock().unwrap() = Default::default();
+    // Picks are view state: cancellation keeps a newer selection.
+    h.app.session.selection = vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }];
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || {
+        h.step(&json!({"key":"Escape"})).unwrap();
+    });
+    assert_eq!(window.features(), (0, 0), "Cancel never rebuilds the old suffix on the window thread");
+    assert!(h.app.dialog.is_none() && h.app.applying.is_none() && h.app.editing_state.is_none());
+    assert!(finish.send(prepared).is_err());
+    assert_eq!(h.app.session.feature_edit_sketch, None, "Cancel clears the temporary sketch override");
+    assert_eq!(h.app.session.visibility, visibility, "temporary sketch display does not change stored visibility");
+    assert_eq!(h.app.session.doc.marker, None);
+    assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.world_state().unwrap()));
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::Axis { name: "X".into(), feature: None }]);
+}
+
+#[test]
+fn replacing_a_document_discards_pending_apply_and_editor_backup() {
+    let (mut h, target) = cut_chain();
+    h.call("ui.editFeature", json!({"feature":target}));
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.run("file.new", json!({})).unwrap();
+    assert!(h.app.dialog.is_none() && h.app.applying.is_none() && h.app.editing_state.is_none());
+    assert!(finish.send(prepared).is_err());
+    h.frames(3);
+    assert!(h.app.session.doc.features.is_empty());
+}
+
+#[test]
+fn cancelling_a_stale_editor_preserves_the_newer_document() {
+    let (mut h, target) = cut_chain();
+    h.call("ui.editFeature", json!({"feature":target}));
+    h.app.session.execute("solid.box", &json!({"length":2,"width":2,"height":2})).unwrap();
+    let document = h.app.session.doc.clone();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&document, &h.app.session.doc));
+    assert!(h.app.dialog.is_none());
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+}
+
+#[test]
+fn hiding_an_origin_plane_during_feature_edit_allows_ok_and_cancel() {
+    for apply in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (command, params) in [
+            ("sketch.create", json!({"plane":"XY"})),
+            ("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[30,20]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance":10,"operation":"new"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        h.call("ui.editFeature", json!({"feature":"Extrude1"}));
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"dialog:Distance"}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"20 mm"})).unwrap();
+        h.step(&json!({"click":{"handle":"fold:Origin"}})).unwrap();
+        h.step(&json!({"click":{"handle":"eye:XY"}})).unwrap();
+        assert!(h.app.session.visibility.hidden_origin.iter().any(|name| name == "XY"));
+        if apply {
+            h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+            until_applied(&mut h);
+        } else {
+            h.step(&json!({"key":"Escape"})).unwrap();
+        }
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|dialog| dialog.error.as_ref()));
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "{:?}", h.app.status);
+        assert_eq!(h.app.session.doc.marker, None);
+        assert!(h.app.session.visibility.hidden_origin.iter().any(|name| name == "XY"));
+        h.step(&json!({"expect":{"bodies":1,"volume":if apply {12000} else {6000}}})).unwrap();
+        if apply {
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.marker, None);
+            assert!(h.app.session.visibility.hidden_origin.iter().any(|name| name == "XY"));
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.marker, None, "undoing the eye click keeps the complete timeline");
+        assert!(!h.app.session.visibility.hidden_origin.iter().any(|name| name == "XY"));
+        h.step(&json!({"expect":{"bodies":1,"volume":6000}})).unwrap();
+    }
+}
+
+#[test]
+fn a_worker_error_then_cancel_preserves_original_world_history_redo_and_selection() {
+    let (mut h, target) = cut_chain();
+    h.app.run("solid.box", json!({"corner":[100,0,0],"length":2,"width":2,"height":2})).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let document = h.app.session.doc.clone();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len());
+    h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id: target }];
+    let selection = h.app.session.selection.clone();
+    h.call("ui.editFeature", json!({"feature":target}));
+    let prefix = h.app.session.doc.clone();
+    let dialog = h.app.dialog.as_mut().unwrap();
+    if let crate::dialogs::Kind::Extrude { distance, .. } = &mut dialog.kind {
+        *distance = "missing_extent".into();
+    }
+    let dialog = dialog.clone();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || {
+        // Exercise the production worker directly: a preview may disable the OK widget
+        // for this deliberately invalid expression before a synthetic click reaches it.
+        h.app.applying = crate::dialogs::begin_applying(&h.app, &dialog);
+        assert!(h.app.applying.is_some(), "the real apply worker was started");
+        until_applied(&mut h);
+        assert!(h.app.dialog.as_ref().and_then(|d| d.error.as_ref()).is_some_and(|error| error.contains("missing_extent")), "{:?}", h.app.dialog);
+        assert!(std::sync::Arc::ptr_eq(&prefix, &h.app.session.doc), "worker failure leaves the live prefix untouched");
+        h.step(&json!({"key":"Escape"})).unwrap();
+    });
+    assert_eq!(window.features(), (0, 0));
+    assert!(std::sync::Arc::ptr_eq(&document, &h.app.session.doc));
+    assert!(std::sync::Arc::ptr_eq(&world, &h.app.session.world_state().unwrap()));
+    assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+    assert_eq!(h.app.session.selection, selection);
+}
+
+#[test]
+fn another_interactive_command_closes_the_editor_without_rebuilding_its_old_suffix() {
+    let (mut h, target) = cut_chain();
+    let document = h.app.session.doc.clone();
+    h.call("ui.editFeature", json!({"feature":target}));
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || h.app.start("solid.hole"));
+    assert_eq!(window.features(), (0, 0));
+    assert!(std::sync::Arc::ptr_eq(&document, &h.app.session.doc));
+    assert!(h.app.editing_state.is_none());
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.editing.is_none() && matches!(d.kind, crate::dialogs::Kind::Hole { .. })));
+}
+
+#[test]
+fn a_changed_display_quality_warms_the_result_without_replaying_commands() {
+    let mut h = square_on_a_block();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.preferences.display_quality = "fine".into();
+    finish.send(prepared).ok().unwrap();
+    h.frames(1);
+    let progress = h.app.applying.as_ref().expect("the new display plans run off the window thread").progress.clone();
+    until_applied(&mut h);
+    assert_eq!(progress.features(), (0, 0), "changing display quality does not replay the geometry commands");
+    assert!(h.app.dialog.is_none());
+    h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
+}
+
+/// OK's result waits for the display quality this window draws at, not for the process-wide
+/// level: another window in the process (every other test's, on a busy test run) setting its own
+/// level each frame kept the result waiting until `until_applied` gave up.
+#[test]
+fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let mut h = square_on_a_block();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.preferences.display_quality = "fine".into();
+    let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Normal);
+    finish.send(prepared).ok().unwrap();
+    h.frames(1);
+    let progress = h.app.applying.as_ref().expect("the new display plans run off the window thread").progress.clone();
+    until_applied(&mut h);
+    assert!(h.app.applying.is_none(), "the warmed result is still waiting for the process-wide display quality");
+    assert_eq!(progress.features(), (0, 0), "changing display quality does not replay the geometry commands");
+    assert!(h.app.dialog.is_none());
+    h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
+}
+
+/// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
+/// computes it beside the window though the dialog has no live preview, and adopts it as one
+/// undo step.
+#[test]
+fn a_section_stack_is_computed_beside_the_window() {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.section_stack");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().expect("the Section Stack dialog");
+    d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
+    if let crate::dialogs::Kind::MeshSectionStack { spacing, .. } = &mut d.kind {
+        *spacing = "10 mm".into();
+    }
+    let undo = h.app.session.undo.len();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    assert!(h.app.applying.is_some(), "computing beside the window");
+    finish.send(()).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    let sketches = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).count();
+    assert_eq!(sketches, 4, "0.001, 10.001, 20.001 and 29.999");
+}
+
+/// An imported 10 × 20 × 30 box mesh, selected, with the Convert Mesh dialog open on it.
+fn imported_mesh_for_conversion() -> Harness {
+    use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
+    let body = solidcraft_engine::kernel::box_solid(solidcraft_kernel::api::Vec3::ZERO, solidcraft_kernel::api::Vec3::new(10., 20., 30.)).unwrap();
+    let mesh = body.mesh(&solidcraft_engine::kernel::MeshTolerance::chord(0.01)).unwrap();
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "box.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: mesh.positions.iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
+                triangles: mesh.triangles.iter().flatten().copied().collect(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = solidcraft_engine::Session::new(doc);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Mesh".into() }];
+    h.app.start("mesh.convert");
+    h.frames(1);
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "Convert Mesh has no live preview");
+    h
+}
+
+/// Convert Mesh has no preview but takes seconds on a large mesh: OK computes it beside the
+/// window, which goes on drawing, and applies it once it is in, without evaluating it again.
+#[test]
+fn convert_mesh_is_computed_beside_the_window() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some(), "OK computes beside the window");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing applied in the frame OK starts");
+    finish.send(()).unwrap();
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_applied(&mut h));
+    assert_eq!(window.features(), (0, 0), "adoption does not evaluate on the window thread");
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert!(!h.app.session.model.state().body("Mesh").unwrap().body.is_mesh(), "rebuilt as faces");
+}
+
+/// Cancel while Convert Mesh computes stops it and leaves the imported mesh and the design as they were.
+#[test]
+fn cancelling_convert_mesh_while_it_computes_keeps_the_mesh() {
+    let mut h = imported_mesh_for_conversion();
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.applying.is_some());
+    let progress = h.app.applying.as_ref().unwrap().progress.clone();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+    assert!(progress.is_cancelled(), "the worker is told to stop");
+    finish.send(()).ok();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert!(h.app.session.model.state().body("Mesh").unwrap().body.is_mesh());
+}
+
+/// Frames until the window's preview of exactly what OK runs is in.
+fn until_previewed(h: &mut Harness) {
+    // The preview's round runs on a worker thread; the ceiling is only for one that never comes.
+    let began = std::time::Instant::now();
+    loop {
+        h.frame();
+        let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        if h.app.preview.evaluated_for(&cmds, h.app.session.revision).is_some() {
+            break;
+        }
+        assert!(h.app.preview.busy || h.app.preview.error.is_none(), "the preview failed: {:?}", h.app.preview.error);
+        assert!(began.elapsed() < Duration::from_secs(300), "no preview");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Open the round `Round` for editing, set its radius to `radius` mm and wait for its preview
+/// of exactly what OK will run (#27101). The preview of the round as it was is waited for first,
+/// so no preview left behind for older inputs still builds afterwards.
+fn edit_round(h: &mut Harness, radius: &str) {
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Round"}})).unwrap();
+    until_previewed(h);
+    let Some(crate::dialogs::Kind::Fillet { radius: r, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the round's window") };
+    *r = radius.into();
+    until_previewed(h);
+}
+
+/// Features built so far by this design's models: the window's, its previews', OK's (they
+/// share one evaluation cache, [`solidcraft_engine::doc::EvalCache::built`]).
+fn built(h: &Harness) -> usize {
+    h.app.session.model.cache.lock().unwrap().built
+}
+
+/// Whether this machine has one core, saying that `test` is skipped there: with one core the
+/// feature checks run in line, and OK builds a round again rather than take its preview's build
+/// (#27101), whose check it could only run beside the evaluation.
+fn one_core(test: &str) -> bool {
+    let one = std::thread::available_parallelism().map_or(1, usize::from) < 2;
+    if one {
+        eprintln!("{test}: skipped: one core, the feature checks run in line and OK builds the round again");
+    }
+    one
+}
+
+/// #27101: OK after a fillet's live preview takes the preview's round and only checks it: the
+/// edit builds the round once, for the preview, and OK builds it no more. The round is the one
+/// asked for: the rim's round takes the ring outside a quarter circle of radius r off the corner,
+/// its area r²(1 - π/4), its centroid r/(6(1 - π/4)) out from the round's centre line (Pappus).
+#[test]
+fn ok_takes_the_previews_round_and_builds_it_no_more() {
+    if one_core("ok_takes_the_previews_round_and_builds_it_no_more") {
+        return;
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.cylinder", json!({"radius": 20, "height": 30, "name": "Post"})).unwrap();
+    h.app.run("solid.fillet", json!({"edges": [[20, 0, 30]], "radius": 2, "name": "Round"})).unwrap();
+    h.frames(2);
+    let edit = built(&h);
+    edit_round(&mut h, "5");
+    let ok = built(&h);
+    assert!(ok > edit, "the preview builds the round");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(built(&h), ok, "OK built the round again: the edit builds it only for its preview");
+    assert_eq!(h.app.session.doc.marker, None);
+    let volume = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let (big, r) = (20.0_f64, 5.0_f64);
+    let area = r * r * (1.0 - std::f64::consts::FRAC_PI_4);
+    let centroid = big - r + r / (6.0 * (1.0 - std::f64::consts::FRAC_PI_4));
+    let expected = std::f64::consts::PI * big * big * 30.0 - 2.0 * std::f64::consts::PI * centroid * area;
+    assert!((volume - expected).abs() < expected * 1e-5, "{volume} != {expected}");
+}
+
+/// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
+/// its face) previews, unchecked; OK takes that build, its check refuses it, and the window says
+/// exactly what OK says when it builds the round itself.
+#[test]
+fn ok_refuses_the_previews_round_with_the_words_building_it_gives() {
+    if one_core("ok_refuses_the_previews_round_with_the_words_building_it_gives") {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("solidcraft-27101-ui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("block.step");
+    std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
+    let import = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Import { .. })).unwrap().id;
+    h.app.session.model.result(import).and_then(|r| r.import_report.clone()).expect("the import's check").settled().expect("the check ends");
+    h.frames(2);
+    // Made with the check off: on this part the check refuses a round (its input already fails it).
+    h.app.preferences.validation = solidcraft_engine::kernel::Validation::Off;
+    h.frames(1);
+    h.app.run("solid.fillet", json!({"edges": [[10, 30, 10]], "radius": 1, "body": "Bloco", "name": "Round"})).unwrap();
+    h.app.preferences.validation = solidcraft_engine::kernel::Validation::EachFeature;
+    h.frames(1);
+    edit_round(&mut h, "1.5");
+    let ok = built(&h);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    until_applied(&mut h);
+    let refused = h.app.dialog.as_ref().and_then(|d| d.error.clone()).expect("OK is refused");
+    assert!(refused.contains("SMLib's check refuses the result"), "{refused}");
+    assert_eq!(built(&h), ok, "OK took the preview's round");
+    // The same OK without the preview, on an emptied cache, builds the round and refuses it so.
+    *h.app.session.model.cache.lock().unwrap() = Default::default();
+    assert_eq!(result(&h).err(), Some(refused));
+    assert!(built(&h) >= 1, "built without the preview");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Frames until the reply to a request computing off the window thread comes (its worker's
+/// answer is in: a few seconds at most).
+fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.app.poll_control_jobs(&h.ctx);
+        if let Ok(v) = reply.try_recv() {
+            return v;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    reply.try_recv().expect("answered")
+}
+
+/// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
+fn untimed(v: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match v {
+        Value::Object(o) => {
+            Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(untimed).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// An agent checking an assembly sends its readings in one batch: the clearance at a gap, the
+/// free occurrences, the centre of mass. Sent alone, each was read on a copy; in a batch they all
+/// ran on the window thread, which froze for three to nine minutes on an assembly of about a
+/// thousand bodies. They are now answered ahead on a copy, and the window's run of the batch takes
+/// those answers: the clearance check says it reused no pair, though a check run here then finds
+/// every pair measured (by the copy, whose pair cache the session shares), so the window measured
+/// none. The reply, the design and its history are those of the batch run at once on the window
+/// thread. The mass properties and the centre of mass sent alone are read on a copy too, and
+/// answer as on the window.
+#[test]
+fn a_batch_that_only_reads_is_answered_beside_the_window() {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let clearance = json!({"clearance": 50});
+    let request = json!({"commands": [
+        step("inspect.clearance", clearance.clone()),
+        step("inspect.free_occurrences", json!({})),
+        step("inspect.center_of_mass", json!({})),
+    ]});
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, "engine.batch", &request);
+    assert!(left.is_none(), "the batch leaves the window thread");
+    assert!(std::sync::Arc::ptr_eq(&base, &h.app.session.doc), "nothing runs while it computes");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["result"]["completed"], 3, "{beside}");
+    let check = &beside["result"]["results"][0];
+    let tested = check["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {check}");
+    assert_eq!(check["pairs_reused"].as_u64(), Some(0), "measured once, on the copy: {check}");
+    let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let here = h.app.run("inspect.clearance", clearance).unwrap();
+    assert_eq!(here["pairs_reused"].as_u64(), Some(tested), "the window's own check finds every pair measured: {here}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    assert!(*base == *twin.app.session.doc, "the design the batch was sent for");
+    let (req, at_once) = send(&mut twin, "engine.batch", &request);
+    twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside), untimed(&at_once));
+    assert!(*doc == *twin.app.session.doc, "the same design");
+    assert_eq!(history, twin.app.session.undo.len(), "the same history");
+
+    for command in ["assembly.mass_properties", "inspect.center_of_mass"] {
+        let request = json!({"command": command, "params": {}});
+        let (probe, _) = crate::control::ControlRequest::new("engine.execute", request.clone());
+        assert!(crate::control_job::copy_read_for(&h.app.session, &probe).is_some(), "{command} only reads the design");
+        let (left, reply) = send(&mut h, "engine.execute", &request);
+        assert!(left.is_none(), "{command} is read on a copy");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, json!({})).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
+    }
+}
+
+/// With a motion preview active (`drag_preview`), `inspect.center_of_mass` and
+/// `assembly.mass_properties` sent alone read the parts where the preview shows them, matching the
+/// window.
+#[test]
+fn center_of_mass_sent_alone_reflects_motion_preview() {
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+
+    let before = h.app.run("inspect.center_of_mass", json!({})).unwrap();
+    let occ = h.app.session.doc.occurrences.last().cloned().expect("moving occurrence");
+    let mut moved = occ.transform;
+    moved[3][0] += 50.0;
+    h.app.session.drag_preview =
+        Some(solidcraft_engine::DragPreview { design: std::sync::Arc::clone(&h.app.session.doc), moves: [(occ.id, moved)].into_iter().collect() });
+    let here_com = h.app.run("inspect.center_of_mass", json!({})).unwrap();
+    assert_ne!(untimed(&here_com), untimed(&before), "preview shifted the centre of mass");
+
+    for command in ["inspect.center_of_mass", "assembly.mass_properties"] {
+        let request = json!({"command": command, "params": {}});
+        let (left, reply) = send(&mut h, "engine.execute", &request);
+        assert!(left.is_none(), "{command} is read on a copy");
+        let beside = answered(&mut h, &reply);
+        let here = h.app.run(command, json!({})).unwrap();
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{command}");
+    }
+}
+
+/// When the first reading of a batch fails on the copy, `ReadAnswers::compute` and the ahead
+/// evaluation after it stop right there without running later steps, and the window produces the
+/// same failure reply as a synchronous run.
+#[test]
+fn a_batch_whose_first_reading_fails_stops_copy_work_and_matches_the_window() {
+    let step = |command: &str, params: serde_json::Value| json!({"command": command, "params": params});
+    let clearance = json!({"clearance": 50});
+    let request = json!({"commands": [
+        step("inspect.center_of_mass", json!({"bodies": ["NoSuchBody"]})),
+        step("inspect.clearance", clearance.clone()),
+        step("solid.box", json!({"length": 5, "width": 5, "height": 5})),
+    ]});
+    let send = |h: &mut Harness, method: &str, params: &serde_json::Value| {
+        let (req, reply) = crate::control::ControlRequest::new(method, params.clone());
+        assert!(req.ticket.take());
+        (h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App), reply)
+    };
+
+    let (mut h, ..) = crate::control::tests::joint_drive_design();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let base = h.app.session.doc.clone();
+    let (left, reply) = send(&mut h, "engine.batch", &request);
+    assert!(left.is_none(), "the batch leaves the window thread");
+    let beside = answered(&mut h, &reply);
+    assert_eq!(beside["result"]["completed"], json!(0), "{beside}");
+    assert_eq!(beside["result"]["failed"]["index"], json!(0), "{beside}");
+    assert_eq!(beside["result"]["failed"]["command"], json!("inspect.center_of_mass"), "{beside}");
+
+    // Neither `ReadAnswers::compute` nor `ahead.evaluate_counting` ran step 1 on the copy, so the
+    // shared clearance pair cache stayed cold.
+    let here = h.app.run("inspect.clearance", clearance).unwrap();
+    let tested = here["pairs_tested"].as_u64().unwrap_or_default();
+    assert!(tested > 0, "the clearance check tests pairs: {here}");
+    assert_eq!(here["pairs_reused"].as_u64(), Some(0), "copy must not have measured pairs after step 0 failed: {here}");
+
+    let (mut twin, ..) = crate::control::tests::joint_drive_design();
+    twin.app.home.open = false;
+    twin.app.apply_off_thread = None;
+    assert!(*base == *twin.app.session.doc);
+    let (req, at_once) = send(&mut twin, "engine.batch", &request);
+    twin.app.run_control(&twin.ctx, req.expect("runs at once"));
+    let at_once = at_once.try_recv().expect("answered at once");
+    assert_eq!(untimed(&beside), untimed(&at_once));
+    assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len());
 }

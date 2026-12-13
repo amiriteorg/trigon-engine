@@ -164,8 +164,8 @@ mod tests {
         assert_eq!(b.urls.website, "https://solidcraft.io");
         assert_eq!(b.urls.docs, "https://docs.solidcraft.io/");
         assert_eq!(b.urls.report_bug, "https://github.com/tangency-labs/solidcraft/issues/new");
-        assert_eq!(b.urls.releases.latest_api, "https://api.github.com/repos/bherbruck/solidcraft/releases/latest");
-        assert_eq!(b.urls.releases.page, "https://github.com/bherbruck/solidcraft/releases/latest");
+        assert_eq!(b.urls.releases.latest_api, "https://api.github.com/repos/tangency-labs/solidcraft/releases/latest");
+        assert_eq!(b.urls.releases.page, "https://github.com/tangency-labs/solidcraft/releases/latest");
         assert_eq!(
             b.urls.releases.prefixes,
             ["https://github.com/bherbruck/solidcraft/releases/", "https://github.com/tangency-labs/solidcraft/releases/"]

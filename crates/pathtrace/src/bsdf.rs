@@ -1,7 +1,7 @@
 //! The traced surface response, the CPU twin of the shader's `bsdf_*` functions.
 //!
 //! Evaluation is SolidCraft's own opaque metallic/roughness BRDF
-//! ([`solidcraft_render::surface::OpaqueSurface::brdf`], see docs/render-surface.md): GGX
+//! ([`solidcraft_viewport::surface::OpaqueSurface::brdf`], see docs/render-surface.md): GGX
 //! distribution (Walter, Marschner, Li and Torrance, "Microfacet Models for Refraction through
 //! Rough Surfaces", EGSR 2007), separable Smith visibility, Schlick Fresnel, and a Lambert
 //! diffuse attenuated by the entry and exit Fresnel terms. The path tracer must agree with
@@ -17,7 +17,9 @@
 
 use std::f64::consts::PI;
 
-use solidcraft_geom::Vec3;
+use cad_values::Vec3;
+#[allow(unused_imports)]
+use solidcraft_geom::prelude::*;
 
 use crate::scene::Material;
 
@@ -178,7 +180,7 @@ pub fn sample_vndf(v: Vec3, alpha: f64, u1: f64, u2: f64) -> Vec3 {
 mod tests {
     use super::*;
     use crate::rng::Rng;
-    use solidcraft_render::surface::OpaqueSurface;
+    use solidcraft_viewport::surface::OpaqueSurface;
 
     fn material(base: f32, metallic: f32, roughness: f32, ior: f32) -> Material {
         Material { base_color: [base, base * 0.7, base * 0.4], opacity: 1.0, metallic, roughness, ior, lambertian: false }

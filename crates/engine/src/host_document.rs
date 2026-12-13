@@ -39,6 +39,35 @@ pub(crate) fn reset_all() {
 
 static HOSTS: RwLock<Vec<Arc<dyn HostDocument>>> = RwLock::new(Vec::new());
 
+/// The host's part of the host document `doc.open` is reading, taken up once the design has
+/// opened ([`settle`]). A mutex, not a thread local: the design may be read on another thread
+/// than the one that lands it in the session.
+static STAGED: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> = std::sync::Mutex::new(None);
+
+/// `doc.open` read a host document: `adopt` runs once the design has opened.
+pub(crate) fn stage(adopt: Box<dyn FnOnce() + Send>) {
+    if let Ok(mut staged) = STAGED.lock() {
+        *staged = Some(adopt);
+    }
+}
+
+/// `doc.open` read a design not in a host format: nothing is taken up when it opens.
+pub(crate) fn stage_none() {
+    if let Ok(mut staged) = STAGED.lock() {
+        *staged = None;
+    }
+}
+
+/// The design `doc.open` read has opened: the host takes up its part of a host document, and
+/// every host resets for any other design.
+pub(crate) fn settle() {
+    let adopt = STAGED.lock().ok().and_then(|mut staged| staged.take());
+    match adopt {
+        Some(adopt) => adopt(),
+        None => reset_all(),
+    }
+}
+
 /// Register a host format for this process, replacing one with the same extension. The first
 /// registered is the one new designs are saved as ([`save_extension`]).
 pub fn register(host: Arc<dyn HostDocument>) {

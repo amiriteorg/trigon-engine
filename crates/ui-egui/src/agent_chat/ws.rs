@@ -85,14 +85,14 @@ impl WsTransport {
         let auth = match token.map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => {
                 if !endpoint.token_safe() {
-                    return Err(crate::i18n::tr("ui.ai_token_needs_wss").to_string());
+                    return Err(tr!("ui.ai_token_needs_wss").to_string());
                 }
                 Some(bearer(t)?)
             }
             None => None,
         };
         let mut request = tungstenite::client::IntoClientRequest::into_client_request(endpoint.url.as_str())
-            .map_err(|_| crate::i18n::tr("ui.ai_bad_ws_url").to_string())?;
+            .map_err(|_| tr!("ui.ai_bad_ws_url").to_string())?;
         if let Some(value) = auth {
             request.headers_mut().insert(tungstenite::http::header::AUTHORIZATION, value);
         }
@@ -118,7 +118,7 @@ impl WsTransport {
 
 /// The `Authorization` header for `token`, marked sensitive.
 fn bearer(token: &str) -> Result<tungstenite::http::HeaderValue, String> {
-    let bad = || crate::i18n::tr("ui.ai_bad_token").to_string();
+    let bad = || tr!("ui.ai_bad_token").to_string();
     if token.len() > MAX_TOKEN {
         return Err(bad());
     }
@@ -206,13 +206,13 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
 
 fn handshake_error<S: tungstenite::handshake::HandshakeRole>(at: &str, e: tungstenite::HandshakeError<S>) -> String {
     match e {
-        tungstenite::HandshakeError::Interrupted(_) => format!("{at}: {}", crate::i18n::tr("ui.ai_no_answer")),
+        tungstenite::HandshakeError::Interrupted(_) => format!("{at}: {}", tr!("ui.ai_no_answer")),
         tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => {
             let status = r.status().as_u16();
             if matches!(status, 401 | 403) {
-                crate::i18n::format("ui.ai_remote_refused", &[("place", at), ("status", &status.to_string())])
+                tr!("ui.ai_remote_refused", place = at, status = &status.to_string())
             } else {
-                crate::i18n::format("ui.ai_remote_not_ws", &[("place", at), ("status", &status.to_string())])
+                tr!("ui.ai_remote_not_ws", place = at, status = &status.to_string())
             }
         }
         tungstenite::HandshakeError::Failure(e) => format!("{at}: {e}"),
@@ -240,7 +240,7 @@ fn pump(ws: &mut WebSocket<Stream>, outgoing: &Receiver<String>, tx: &Sender<Fro
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     close(ws);
-                    return crate::i18n::tr("ui.ai_remote_closed").to_string();
+                    return tr!("ui.ai_remote_closed").to_string();
                 }
             }
         }
@@ -255,7 +255,7 @@ fn pump(ws: &mut WebSocket<Stream>, outgoing: &Receiver<String>, tx: &Sender<Fro
                 for line in text.as_str().split('\n').map(str::trim).filter(|l| !l.is_empty()) {
                     if tx.send(FromAgent::Line(line.to_string())).is_err() {
                         close(ws);
-                        return crate::i18n::tr("ui.ai_remote_closed").to_string();
+                        return tr!("ui.ai_remote_closed").to_string();
                     }
                     sent = true;
                 }
@@ -270,20 +270,20 @@ fn pump(ws: &mut WebSocket<Stream>, outgoing: &Receiver<String>, tx: &Sender<Fro
                 let _ = ws.flush();
                 let why = frame.map(|f| f.reason.as_str().chars().take(200).collect::<String>()).filter(|r| !r.is_empty());
                 return match why {
-                    Some(r) => format!("{}: {r}", crate::i18n::tr("ui.ai_remote_closed")),
-                    None => crate::i18n::tr("ui.ai_remote_closed").to_string(),
+                    Some(r) => format!("{}: {r}", tr!("ui.ai_remote_closed")),
+                    None => tr!("ui.ai_remote_closed").to_string(),
                 };
             }
             Err(e) if timed_out(&e) => {}
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
-                return crate::i18n::tr("ui.ai_remote_closed").to_string();
+                return tr!("ui.ai_remote_closed").to_string();
             }
             Err(tungstenite::Error::Capacity(_)) => {
                 // The oversized frame is still half read: reading again would trip the library's
                 // own buffer checks, so only a close frame goes out.
                 let _ = ws.close(None);
                 let _ = ws.flush();
-                return crate::i18n::tr("ui.ai_remote_too_big").to_string();
+                return tr!("ui.ai_remote_too_big").to_string();
             }
             Err(e) => return e.to_string(),
         }
@@ -472,7 +472,7 @@ pub(super) mod tests {
         let t = WsTransport::connect(&ep, None, || {}).unwrap();
         let (lines, why) = drain(&t);
         assert_eq!(lines, ["{\"before\":1}"]);
-        assert_eq!(why, [crate::i18n::tr("ui.ai_remote_too_big")]);
+        assert_eq!(why, [tr!("ui.ai_remote_too_big")]);
     }
 
     /// A socket that writes in small pieces with pauses longer than the client's read timeout, so

@@ -4,11 +4,10 @@
 use super::build_scene;
 use crate::{Services, SolveApp};
 use serde_json::json;
-use solidcraft_engine::Session;
 
 /// `Kept` and `Gone` blocks, a sketch `Edited` made after both, and `Gone` deleted after it.
 fn app() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     for (name, x) in [("Kept", 0.0), ("Gone", 20.0)] {
         s.execute("sketch.create", &json!({"plane": "XY", "name": format!("{name}Sketch")})).unwrap();
         s.execute("sketch.rectangle.two_point", &json!({"p0": [x, 0], "p1": [x + 10.0, 10]})).unwrap();
@@ -21,7 +20,7 @@ fn app() -> SolveApp {
     s.execute("solid.remove", &json!({"bodies": ["Gone"]})).unwrap();
     let mut app = SolveApp::new(s, Services::default());
     app.ui.ground_shadow = false;
-    app.ui.show_origin = false;
+    app.set_origin_shown(false);
     app
 }
 

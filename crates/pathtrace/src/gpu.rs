@@ -10,8 +10,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use solidcraft_geom::Vec3;
-use solidcraft_render::Camera;
+use cad_values::Vec3;
+#[allow(unused_imports)]
+use solidcraft_geom::prelude::*;
+use solidcraft_viewport::Camera;
 use wgpu::util::DeviceExt;
 
 use crate::bvh::Bvh;
@@ -619,7 +621,7 @@ impl Tracer {
     /// The developed image: straight-alpha sRGB8 RGBA, row-major, top row first.
     pub fn rgba8(&self) -> Result<Vec<u8>> {
         let (w, h) = (self.settings.width, self.settings.height);
-        let bg = self.settings.background.map(|c| solidcraft_render::surface::srgb8_to_linear(c) as f32);
+        let bg = self.settings.background.map(|c| crate::scene::srgb8_to_linear(c) as f32);
         let exposure = (2f64.powf(self.settings.exposure_ev)) as f32;
         let tone: [[u32; 4]; 2] = [
             [w, h, self.samples, u32::from(self.settings.transparent_background)],

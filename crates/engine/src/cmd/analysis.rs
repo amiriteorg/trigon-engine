@@ -12,7 +12,7 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::{Result, Session};
 
-pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("analysis.static_stress", "Static Stress", static_stress).icon("compute").noundo().params(
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("analysis.static_stress", "Static Stress", static_stress).at("SOLID", "INSPECT").icon("compute").noundo().params(
     "body?: name (default: the only body); fixed: [[x,y,z]…] a point inside each face held in place (body_topology gives each face's point); \
      loads: [{faces: [[x,y,z]…], force?: [fx,fy,fz] N (the total, spread over the faces by area), pressure?: MPa (into the faces)}]; \
      material?: a built-in material (default: the body's; Oak and the default material have no elastic data); youngs_modulus_mpa?, \
@@ -114,7 +114,7 @@ mod native {
         let nf = std::env::var_os(NF)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| bad(cmd, "not available: set SOLIDCRAFT_NIGHTFALL to Nightfall's nf (it solves the analysis)"))?;
-        let st = s.world_state();
+        let st = s.world_state()?;
         let body = match str_(p, "body") {
             Some(name) => st.body(name).ok_or_else(|| bad(cmd, format!("no body named {name}")))?,
             None => match st.bodies.as_slice() {

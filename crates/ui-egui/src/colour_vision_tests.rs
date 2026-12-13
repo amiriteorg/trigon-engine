@@ -5,15 +5,16 @@
 //! with their paper, Brettel on white and its own anchors.
 //!
 //! When a token edit breaks a mode here, adjust its measured variant. Shared icon accents live
-//! in `assets/icons/ui/design/palette.toml`; `assets/styles/ui/palettes.rs` links those generated
-//! values to UI tokens and owns the remaining UI-only colour-vision adjustments.
+//! in `crates/color/inputs/palette.toml`; `crates/theme/src/palettes.rs` holds the primary
+//! strokes the UI tokens share with them (`icon_strokes`, held equal by an icon test) and owns the remaining UI-only colour-vision adjustments.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 
 use egui::Color32;
 use serde_json::json;
 
-use crate::theme::{ColorVision, Tokens};
+use solidcraft_theme::{ColorVision, Tokens};
 
 type Rgb8 = [u8; 3];
 type V3 = [f64; 3];
@@ -52,11 +53,11 @@ fn eye(mode: ColorVision) -> Eye {
 // ---- the instruments ----
 
 fn to_lin(c: f64) -> f64 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).det_powf(2.4) }
 }
 
 fn to_srgb(c: f64) -> f64 {
-    if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.det_powf(1.0 / 2.4) - 0.055 }
 }
 
 fn mul(m: &M3, v: V3) -> V3 {
@@ -147,7 +148,7 @@ fn simulate(c: Rgb8, eye: Eye, how: Instrument) -> V3 {
 /// CIELAB (D65) of an sRGB colour.
 fn lab(srgb: V3) -> V3 {
     let [x, y, z] = mul(&XYZ_FROM_LIN, srgb.map(to_lin));
-    let f = |t: f64| if t > (6.0f64 / 29.0).powi(3) { t.cbrt() } else { t / (3.0 * (6.0f64 / 29.0).powi(2)) + 4.0 / 29.0 };
+    let f = |t: f64| if t > (6.0f64 / 29.0).det_powi(3) { t.det_cbrt() } else { t / (3.0 * (6.0f64 / 29.0).det_powi(2)) + 4.0 / 29.0 };
     let (fx, fy, fz) = (f(x / 0.95047), f(y), f(z / 1.08883));
     [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
 }
@@ -155,12 +156,12 @@ fn lab(srgb: V3) -> V3 {
 /// CIEDE2000 (Sharma, Wu, Dalal 2005).
 fn de2000(l1: V3, l2: V3) -> f64 {
     let ([lightness1, a1, b1], [lightness2, a2, b2]) = (l1, l2);
-    let (c1, c2) = (a1.hypot(b1), a2.hypot(b2));
+    let (c1, c2) = (a1.det_hypot(b1), a2.det_hypot(b2));
     let cb = (c1 + c2) / 2.0;
-    let g = 0.5 * (1.0 - (cb.powi(7) / (cb.powi(7) + 25f64.powi(7))).sqrt());
+    let g = 0.5 * (1.0 - (cb.det_powi(7) / (cb.det_powi(7) + 25f64.det_powi(7))).sqrt());
     let (a1p, a2p) = ((1.0 + g) * a1, (1.0 + g) * a2);
-    let (c1p, c2p) = (a1p.hypot(b1), a2p.hypot(b2));
-    let hue = |b: f64, a: f64, c: f64| if c == 0.0 { 0.0 } else { b.atan2(a).to_degrees().rem_euclid(360.0) };
+    let (c1p, c2p) = (a1p.det_hypot(b1), a2p.det_hypot(b2));
+    let hue = |b: f64, a: f64, c: f64| if c == 0.0 { 0.0 } else { b.det_atan2(a).to_degrees().rem_euclid(360.0) };
     let (h1p, h2p) = (hue(b1, a1p, c1p), hue(b2, a2p, c2p));
     let dlp = lightness2 - lightness1;
     let dcp = c2p - c1p;
@@ -173,7 +174,7 @@ fn de2000(l1: V3, l2: V3) -> f64 {
     } else {
         h2p - h1p + 360.0
     };
-    let dhp_big = 2.0 * (c1p * c2p).sqrt() * (dhp / 2.0).to_radians().sin();
+    let dhp_big = 2.0 * (c1p * c2p).sqrt() * (dhp / 2.0).to_radians().det_sin();
     let lbp = (lightness1 + lightness2) / 2.0;
     let cbp = (c1p + c2p) / 2.0;
     let hbp = if c1p * c2p == 0.0 {
@@ -185,15 +186,15 @@ fn de2000(l1: V3, l2: V3) -> f64 {
     } else {
         (h1p + h2p - 360.0) / 2.0
     };
-    let cos = |deg: f64| deg.to_radians().cos();
+    let cos = |deg: f64| deg.to_radians().det_cos();
     let t = 1.0 - 0.17 * cos(hbp - 30.0) + 0.24 * cos(2.0 * hbp) + 0.32 * cos(3.0 * hbp + 6.0) - 0.20 * cos(4.0 * hbp - 63.0);
-    let dtheta = 30.0 * (-((hbp - 275.0) / 25.0).powi(2)).exp();
-    let rc = 2.0 * (cbp.powi(7) / (cbp.powi(7) + 25f64.powi(7))).sqrt();
-    let sl = 1.0 + 0.015 * (lbp - 50.0).powi(2) / (20.0 + (lbp - 50.0).powi(2)).sqrt();
+    let dtheta = 30.0 * (-((hbp - 275.0) / 25.0).det_powi(2)).det_exp();
+    let rc = 2.0 * (cbp.det_powi(7) / (cbp.det_powi(7) + 25f64.det_powi(7))).sqrt();
+    let sl = 1.0 + 0.015 * (lbp - 50.0).det_powi(2) / (20.0 + (lbp - 50.0).det_powi(2)).sqrt();
     let sc = 1.0 + 0.045 * cbp;
     let sh = 1.0 + 0.015 * cbp * t;
-    let rt = -(2.0 * dtheta).to_radians().sin() * rc;
-    ((dlp / sl).powi(2) + (dcp / sc).powi(2) + (dhp_big / sh).powi(2) + rt * (dcp / sc) * (dhp_big / sh)).sqrt()
+    let rt = -(2.0 * dtheta).to_radians().det_sin() * rc;
+    ((dlp / sl).det_powi(2) + (dcp / sc).det_powi(2) + (dhp_big / sh).det_powi(2) + rt * (dcp / sc) * (dhp_big / sh)).sqrt()
 }
 
 fn diff(a: Rgb8, b: Rgb8, eye: Eye, how: Instrument) -> f64 {
@@ -259,17 +260,24 @@ fn groups(t: &Tokens) -> Vec<Group> {
                 ("sketch", t.sketch),
                 ("sketch_fixed", t.sketch_fixed),
                 ("sketch_locked", t.sketch_locked),
+                ("sketch_conflict", t.sketch_conflict),
                 ("sketch_projected", t.sketch_projected),
                 ("sketch_lost", t.sketch_lost),
                 ("sketch_construction", t.sketch_construction),
                 ("sketch_centerline", t.sketch_centerline),
+                ("sketch_group", t.sketch_group),
                 ("preview_sketch", t.preview_sketch),
             ],
             &[("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)],
         ),
         group(
             "sketch points",
-            &[("sketch_point", t.sketch_point), ("sketch_point_free", t.sketch_point_free), ("sketch_locked", t.sketch_locked)],
+            &[
+                ("sketch_point", t.sketch_point),
+                ("sketch_point_free", t.sketch_point_free),
+                ("sketch_locked", t.sketch_locked),
+                ("sketch_conflict", t.sketch_conflict),
+            ],
             &[("viewport_top", t.viewport_top)],
         ),
         group(
@@ -280,6 +288,46 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("card text", &[("form_ink", t.form_ink), ("form_error", t.form_error)], &[("dialog_body", t.dialog_body)]),
         group("card hints", &[("form_dim", t.form_dim)], &[("dialog_body", t.dialog_body)]),
         group("card primary", &[("form_primary", t.form_primary)], &[("dialog_body", t.dialog_body)]),
+        // The Edit Plate window draws the member face a Mating Surface bolts to beside the plate's own lines.
+        group("end plate mating face", &[("end_plate_mating", t.end_plate_mating), ("form_ink", t.form_ink)], &[("dialog_body", t.dialog_body)]),
+        group("navigation status", &[("form_primary", t.form_primary), ("warning", t.warning)], &[("dialog_body", t.dialog_body)]),
+        // NAVIGATOR_AXES draws all three axes on the figure ground; its filled tips have letters.
+        group(
+            "Preferences figure axes",
+            &[("figure_axis_x", t.figure_axis_x), ("figure_axis_y", t.figure_axis_y), ("figure_axis_z", t.figure_axis_z)],
+            &[("figure_ground", t.figure_ground)],
+        ),
+        group(
+            "Preferences axis letters",
+            &[("pref_on_accent", t.pref_on_accent)],
+            &[("figure_axis_x", t.figure_axis_x), ("figure_axis_y", t.figure_axis_y), ("figure_axis_z", t.figure_axis_z)],
+        ),
+        // Selection outlines and active geometry are drawn over the model and paper surfaces.
+        group(
+            "Preferences figure actions",
+            &[("figure_accent", t.figure_accent)],
+            &[
+                ("figure_ground", t.figure_ground),
+                ("figure_card", t.figure_card),
+                ("figure_face_top", t.figure_face_top),
+                ("figure_face_left", t.figure_face_left),
+                ("figure_face_right", t.figure_face_right),
+            ],
+        ),
+        // ASSEMBLY_MOVE and the orbit figures distinguish the active ring from the reference dot.
+        group("Preferences figure markers", &[("figure_accent", t.figure_accent), ("figure_reference", t.figure_reference)], &[]),
+        group("Preferences reference dots", &[("figure_reference", t.figure_reference)], &[("figure_ground", t.figure_ground)]),
+        // SKETCH_STATE_ICONS shows these three states together on top-face pads.
+        group(
+            "Preferences sketch states",
+            &[("figure_ok", t.figure_ok), ("figure_warn", t.figure_warn), ("figure_conflict", t.figure_conflict)],
+            &[("figure_ground", t.figure_ground), ("figure_face_top", t.figure_face_top)],
+        ),
+        // Badge text and selected-card marks use these exact pairs; WCAG ratios are also
+        // guarded by solidcraft_theme's preferences_foreground_pairs_hold_small_text_contrast.
+        group("Preferences warning badge", &[("pref_note", t.pref_note)], &[("pref_note_fill", t.pref_note_fill)]),
+        group("Preferences success badge", &[("pref_ok", t.pref_ok)], &[("pref_ok_fill", t.pref_ok_fill)]),
+        group("Preferences selected marks", &[("pref_on_accent", t.pref_on_accent)], &[("figure_accent", t.figure_accent)]),
         // Validation is identified by its words as well as colour. Measure both the
         // ink and badge surfaces against the corresponding failure states.
         group(
@@ -290,11 +338,42 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("validation status", &[("form_success", t.form_success), ("error", t.error)], &[("panel", t.panel)]),
         group("validation surfaces", &[("form_success_fill", t.form_success_fill), ("form_error_fill", t.form_error_fill)], &[]),
         group("UI text", &[("error", t.error), ("warning", t.warning), ("text", t.text)], &[("panel", t.panel)]),
-        group("origin axes", &[("axis_x", t.axis_x), ("axis_y", t.axis_y), ("axis_z", t.axis_z)], &[("viewport_top", t.viewport_top)]),
-        group("view triad", &[("triad[0]", t.triad[0]), ("triad[1]", t.triad[1]), ("triad[2]", t.triad[2])], &[("viewport_top", t.viewport_top)]),
-        group("gizmo", &[("gizmo[0]", t.gizmo[0]), ("gizmo[1]", t.gizmo[1]), ("gizmo[2]", t.gizmo[2])], &[("viewport_top", t.viewport_top)]),
+        // Every axis drawn: origin, view triad, navigator, Move gizmo… (one set, #976).
+        group("axes", &[("axis_x", t.axis_x), ("axis_y", t.axis_y), ("axis_z", t.axis_z)], &[("viewport_top", t.viewport_top)]),
+        // The Properties window's principal axes, also labelled (#24488).
+        group(
+            "principal axes",
+            &[("principal_axis_1", t.principal_axis_1), ("principal_axis_2", t.principal_axis_2), ("principal_axis_3", t.principal_axis_3)],
+            &[("viewport_top", t.viewport_top)],
+        ),
+        group(
+            "assembly Move",
+            &[("joint_manipulator", t.joint_manipulator), ("joint_axis", t.joint_axis)],
+            &[
+                ("viewport_top", t.viewport_top),
+                ("viewport_bottom", t.viewport_bottom),
+                ("body", t.body),
+                ("sel_face", t.sel_face),
+                ("body_selected", t.body_selected),
+            ],
+        ),
         group("bend lines", &[("bend_up", t.bend_up), ("bend_down", t.bend_down)], &[("viewport_top", t.viewport_top)]),
+        group("curvature comb", &[("comb_envelope", t.comb_envelope), ("comb_teeth", t.comb_teeth)], &[("viewport_top", t.viewport_top)]),
         group("box select", &[("box_window", t.box_window), ("box_crossing", t.box_crossing)], &[("viewport_top", t.viewport_top)]),
+        // Sketch dimensions (#7861): their lines and values, driving and driven, apart from the
+        // curves they measure, the construction lines and the conflict red (each its own group:
+        // those three are measured against each other elsewhere).
+        group(
+            "sketch dimensions",
+            &[("dimension", t.dimension), ("dimension_driven", t.dimension_driven), ("sketch", t.sketch), ("sketch_fixed", t.sketch_fixed)],
+            &[("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)],
+        ),
+        group(
+            "dimensions and construction",
+            &[("dimension", t.dimension), ("dimension_driven", t.dimension_driven), ("sketch_construction", t.sketch_construction)],
+            &[],
+        ),
+        group("dimensions and conflicts", &[("dimension", t.dimension), ("dimension_driven", t.dimension_driven), ("error", t.error)], &[]),
         group(
             "selection",
             &[
@@ -307,7 +386,11 @@ fn groups(t: &Tokens) -> Vec<Group> {
             ],
             &[],
         ),
-        group("section", &[("section_cap", t.section_cap)], &[("body", t.body)]),
+        group(
+            "section",
+            &[("section_cap", t.section_cap), ("section_hatch[0]", t.section_hatch[0]), ("section_hatch[1]", t.section_hatch[1])],
+            &[("body", t.body)],
+        ),
         group("interference", &[("interference", t.interference)], &[("body", t.body)]),
         group(
             "continuity seams",
@@ -319,15 +402,14 @@ fn groups(t: &Tokens) -> Vec<Group> {
             ],
             &[("body", t.body), ("viewport_top", t.viewport_top)],
         ),
-        // The scale's three stops, unlit. Shaded (a stop at one angle to the light, the next at
-        // another), middle and tight merge for a red-green loss (3.3 protan, 5.2 deutan) and flat
-        // and middle for tritan (4.6). That is the scale's own fault, in Off too: #975.
+        // The scale's three stops, unlit. Along the scale, see
+        // `the_curvature_scale_lightens_steadily_for_every_eye` (#975).
         group(
             "curvature map",
             &[
-                ("analysis.curvature[0]", crate::theme::srgb(a.curvature[0])),
-                ("analysis.curvature[1]", crate::theme::srgb(a.curvature[1])),
-                ("analysis.curvature[2]", crate::theme::srgb(a.curvature[2])),
+                ("analysis.curvature[0]", solidcraft_theme::srgb(a.curvature[0])),
+                ("analysis.curvature[1]", solidcraft_theme::srgb(a.curvature[1])),
+                ("analysis.curvature[2]", solidcraft_theme::srgb(a.curvature[2])),
             ],
             &[],
         ),
@@ -345,7 +427,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
     ];
     // Tab fills and small-text inks have distinct jobs: compare each with its actual
     // grounds, rather than with the same-hue fill/ink. WCAG text ratios are also guarded
-    // in theme::tests::tab_accents_hold_wcag_small_text_contrast_in_both_themes.
+    // in solidcraft_theme's tab_accents_hold_wcag_small_text_contrast_in_both_themes.
     for (name, ink_name, ink, soft_name, soft) in [
         ("sketch tab text", "sketch_ink", t.sketch_ink, "sketch_soft", t.sketch_soft),
         ("surface tab text", "surface_ink", t.surface_ink, "surface_soft", t.surface_soft),
@@ -366,11 +448,59 @@ fn groups(t: &Tokens) -> Vec<Group> {
         out.push(group(name, &[(key, fill)], &[("panel", t.panel)]));
     }
     out.push(group("dark pill text", &[("tab_on_fill_dark", t.tab_on_fill_dark)], &[("mesh_fill", t.mesh_fill)]));
+    // Miniature figures identify axes by labels and direction, reference points by
+    // position. Each ink must remain visible on its surfaces;
+    // the hues are not the only way to distinguish these marks from one another.
+    for (key, ink) in [
+        ("figure_line", t.figure_line),
+        ("figure_accent", t.figure_accent),
+        ("figure_reference", t.figure_reference),
+        ("figure_axis_x", t.figure_axis_x),
+        ("figure_axis_y", t.figure_axis_y),
+        ("figure_axis_z", t.figure_axis_z),
+        ("figure_ok", t.figure_ok),
+        ("figure_warn", t.figure_warn),
+    ] {
+        out.push(group(key, &[(key, ink)], &[("figure_ground", t.figure_ground), ("figure_card", t.figure_card)]));
+    }
+    // The static sketch-state illustration uses success and warm alert inks on
+    // the top face. Keep success apart from each alert; the two warm warning
+    // shades are not a colour-only legend for live solver states.
+    out.push(group(
+        "preferences sketch states",
+        &[("figure_ok", t.figure_ok), ("figure_warn", t.figure_warn)],
+        &[("figure_face_top", t.figure_face_top)],
+    ));
+    out.push(group("preferences sketch note", &[("figure_ok", t.figure_ok), ("pref_note", t.pref_note)], &[("figure_face_top", t.figure_face_top)]));
+    // Badge words identify the status; check the ink against its own fill, as for
+    // tab text above, rather than treating an ink and its tint as competing states.
+    out.push(group("preferences note", &[("pref_note", t.pref_note)], &[("pref_note_fill", t.pref_note_fill)]));
+    out.push(group("preferences success", &[("pref_ok", t.pref_ok)], &[("pref_ok_fill", t.pref_ok_fill)]));
+    out.push(group("preferences accent ink", &[("pref_on_accent", t.pref_on_accent)], &[("form_primary", t.form_primary)]));
+    // Each kind of drawing line (#18989) and the ink, on a white and a dark sheet: one set for every eye, so no
+    // mode changes them (`each_kind_of_sheet_line_reads_on_its_paper` in the theme crate).
+    for (name, paper, ink, lines) in [
+        ("white sheet lines", ("paper_white", t.paper_white), ("paper_ink", t.paper_ink), ("paper_lines", t.paper_lines)),
+        ("dark sheet lines", ("paper_dark", t.paper_dark), ("paper_dark_ink", t.paper_dark_ink), ("paper_dark_lines", t.paper_dark_lines)),
+    ] {
+        let kinds = sheet_line_names(lines.0);
+        let mut members: Vec<(&'static str, Color32)> = kinds.iter().zip(lines.1).map(|(n, c)| (*n, c)).collect();
+        members.push(ink);
+        out.push(group(name, &members, &[paper]));
+    }
     // The removed part of a cut preview is translucent over the body.
     if let Some(sel) = out.iter_mut().find(|g| g.name == "selection") {
         sel.members.push(("preview_cut", over(t.preview_cut, t.body)));
     }
     out
+}
+
+/// The names of a set of sheet line colours, in `PaperLine` order (`paper_lines[0]`…).
+fn sheet_line_names(set: &'static str) -> [&'static str; 5] {
+    match set {
+        "paper_lines" => ["paper_lines[0]", "paper_lines[1]", "paper_lines[2]", "paper_lines[3]", "paper_lines[4]"],
+        _ => ["paper_dark_lines[0]", "paper_dark_lines[1]", "paper_dark_lines[2]", "paper_dark_lines[3]", "paper_dark_lines[4]"],
+    }
 }
 
 /// Measured by the shaded check in `every_mode_keeps_colours_apart_for_its_eye`.
@@ -379,7 +509,36 @@ const SHADED: [&str; 2] = ["analysis.draft", "analysis.access"];
 /// Tokens no colour vision mode needs to keep apart, and why. A new token fails
 /// `every_token_is_measured_or_carries_no_meaning` until it is in a group above or here.
 const NO_MEANING: &[(&str, &str)] = &[
+    ("paper_blueprint", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
+    ("paper_blueprint_ink", "the drawing's one ink on a blueprint sheet; no category is told by its colour"),
+    ("paper_prussian_blue", "the drawing sheet's paper on screen, a neutral surface; its lines carry the drawing"),
+    ("paper_prussian_blue_ink", "the drawing's one ink on a Prussian blue sheet; no category is told by its colour"),
+    ("library_highlights", "user-assigned named labels, not application status; menu/tooltip name each colour and library tests guard card contrast"),
+    ("figure_white", "neutral axis label and highlight ink; letters identify the axes"),
+    ("figure_black", "neutral hatching and shadows; pattern and geometry carry the meaning"),
+    ("pref_well", "neutral well behind a labelled control or illustration"),
+    ("pref_disabled", "dimmed control ink; label and disabled interaction identify availability"),
+    ("figure_highlight", "neutral model lighting; face geometry and outlines identify the model, not the highlight's hue"),
+    ("figure_shadow", "neutral model shading, never an axis, selection or status category"),
+    ("nav_hover", "neutral hover surface; placement and pointer feedback identify the control"),
+    ("nav_press", "neutral pressed/open surface; interaction and menu presence identify the state"),
+    ("nav_dim", "neutral secondary ink; the Later label identifies the unavailable option"),
+    ("nav_field", "neutral control surface, not a semantic category"),
+    ("nav_tip", "neutral tooltip surface, not a semantic category"),
+    ("nav_tip_ink", "neutral tooltip text; words identify the control and value"),
+    ("nav_tip_key_border", "neutral keycap outline; its key label carries the meaning"),
+    ("nav_viewport", "neutral preview-stage background, not model or status colour"),
+    ("viewport_middle", "the user's own background colour halfway down the view (#9230); themes have none"),
+    ("borders.primary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.secondary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.secondary_dotted", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.tertiary", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.container", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.control", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.primary_inset", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
+    ("borders.bevel", "structural chrome: hierarchy uses width, pattern and placement, not hue"),
     ("file_dim", "File view secondary text, WCAG guarded in theme tests"),
+    ("form_primary_fill", "ground under a filled primary field; form_primary carries the meaning, contrast guarded in theme tests"),
     ("file_recovery_well", "decorative recovery icon ground"),
     ("file_action_height", "layout dimension"),
     ("file_back_height", "layout dimension"),
@@ -435,6 +594,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("font_compass", "layout dimension"),
     ("font_subtitle", "layout dimension"),
     ("font_intro", "layout dimension"),
+    ("font_page_heading", "layout dimension"),
     ("font_article_heading", "layout dimension"),
     ("font_title", "layout dimension"),
     ("font_display", "layout dimension"),
@@ -472,6 +632,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("dialog_label", "dense dialog field label"),
     ("selected_ink", "foreground of selected elements"),
     ("selected_bg", "background of selected elements"),
+    ("card_fill", "neutral nested card ground"),
     ("render_accent", "the Render workspace's identity colour"),
     // The window's chrome: grounds, text and borders (measured as grounds where meaning sits on them).
     ("panel_header", "chrome"),
@@ -494,6 +655,8 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sel_edge_rim", "selection highlight"),
     ("hover_edge", "hover highlight"),
     ("hover_edge_halo", "hover highlight"),
+    ("hover_edge_lit", "hover highlight"),
+    ("hover_feature_edge", "hover highlight"),
     ("sel_profile", "selection highlight"),
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
@@ -508,28 +671,33 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("origin_point", "the origin, alone"),
     ("construction_plane", "a plane"),
     ("body_edge", "the model's edges"),
+    ("isoparm", "a surface's flow lines: a lighter shade of its edges, told apart by width"),
+    ("sketch_halo", "neutral rim beneath sketch curves; the curves carry the state colours"),
     ("grid", "the grid"),
     ("grid_major", "the grid"),
     ("profile_fill", "a closed profile's tint"),
-    ("dimension", "dimension text"),
-    ("dimension_driven", "dimension text, dimmed"),
     ("glyph_bg", "a constraint glyph's ground"),
     ("glyph_edge", "a constraint glyph's edge"),
-    // The navigation cube: labelled faces.
-    ("cube_face", "labelled"),
-    ("cube_border", "labelled"),
-    ("cube_text", "labelled"),
-    ("cube_hover", "hover highlight"),
-    // Not a colour, or the end of a mark that is measured elsewhere.
+    // The navigator: labelled faces.
+    ("navigator_face", "labelled"),
+    ("navigator_border", "labelled"),
+    ("navigator_text", "labelled"),
+    ("navigator_hover", "hover highlight"),
+    // Surface Types: each kind of face in a Component Colors hue. Labelled: the legend names every
+    // kind the model has beside its swatch, and the tooltip names the kind of the face under the
+    // pointer, so the colour never carries the kind alone. Measured as a group, 12 hues of that
+    // palette fall under the floor for every colour vision mode (as low as 1.3 to 1.7), and the
+    // owner chose these hues so the view reads like Component Colors.
+    ("kernel_kinds", "labelled: the legend and the face tooltip name each kind"),
+    // Not a colour.
     ("analysis.hatch", "a flag: stripes on the failing faces"),
-    ("logo[3]", "the mark's white edge"),
     // Icon colours that are a shade of a measured one, or one mark alone.
     ("icons.highlight", "white ink on viewport markers and the agent pointer"),
     ("icons.agent", "the agent's pointer, alone"),
     ("icons.marker_halo", "a dark halo under a marker"),
 ];
 
-/// Every token field, by path (`sketch`, `analysis.draft`, `logo[3]`…): the arrays of distinct
+/// Every token field, by path (`sketch`, `analysis.draft`, `triad`…): the arrays of distinct
 /// meanings by element where only some elements are measured.
 fn token_fields(t: &Tokens) -> BTreeSet<String> {
     let text = format!("{t:#?}");
@@ -555,7 +723,7 @@ fn token_fields(t: &Tokens) -> BTreeSet<String> {
     out
 }
 
-/// A group member's token field (`triad[0]` is part of `triad`).
+/// A group member's token field (`continuity[0]` is part of `continuity`).
 fn field_of(name: &str) -> &str {
     name.split('[').next().unwrap_or(name)
 }
@@ -565,7 +733,7 @@ fn every_token_is_measured_or_carries_no_meaning() {
     for t in [Tokens::light(), Tokens::dark()] {
         let measured: BTreeSet<&str> =
             groups(&t).iter().flat_map(|g| g.members.iter().chain(&g.grounds).map(|(n, _)| field_of(n))).chain(SHADED).collect();
-        // An element of an array (`logo[3]`) is listed for the record; its array is measured.
+        // An element of an array (`triad[0]`) is listed for the record; its array is measured.
         let listed: BTreeSet<&str> = NO_MEANING.iter().map(|(n, _)| field_of(n)).collect();
         let fields = token_fields(&t);
         let unplaced: Vec<&String> = fields.iter().filter(|f| !measured.contains(f.as_str()) && !listed.contains(f.as_str())).collect();
@@ -690,7 +858,7 @@ fn off_gives_the_theme_unchanged() {
     }
 }
 
-/// The token fields whose `Debug` text differs (`triad`, `analysis.draft`…), so a field cannot
+/// The token fields whose `Debug` text differs (`continuity`, `analysis.draft`…), so a field cannot
 /// change in a mode by accident.
 fn changed_fields(a: &Tokens, b: &Tokens) -> BTreeSet<String> {
     let (la, lb) = (format!("{a:#?}"), format!("{b:#?}"));
@@ -724,8 +892,14 @@ fn changed_fields(a: &Tokens, b: &Tokens) -> BTreeSet<String> {
 fn each_mode_changes_only_its_table() {
     let set = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<BTreeSet<_>>();
     let red_green_both = [
-        "triad",
-        "gizmo",
+        "axis_x",
+        "axis_y",
+        "figure_axis_x",
+        "figure_axis_y",
+        "figure_axis_z",
+        "figure_ok",
+        "figure_warn",
+        "figure_conflict",
         "analysis.draft",
         "analysis.access",
         "analysis.hatch",
@@ -737,6 +911,7 @@ fn each_mode_changes_only_its_table() {
         "sketch_accent",
         "preview_sketch",
         "form_success_fill",
+        "sketch_conflict",
     ];
     let mut red_green_light =
         red_green_both.into_iter().filter(|name| !["surface_accent", "mesh_accent", "form_accent"].contains(name)).collect::<Vec<_>>();
@@ -750,6 +925,12 @@ fn each_mode_changes_only_its_table() {
             false,
             ColorVision::Tritan,
             set(&[
+                "figure_axis_x",
+                "figure_axis_y",
+                "figure_axis_z",
+                "figure_ok",
+                "figure_warn",
+                "figure_conflict",
                 "surface_accent",
                 "mesh_accent",
                 "form_accent",
@@ -759,6 +940,7 @@ fn each_mode_changes_only_its_table() {
                 "construction_geom",
                 "glyph_text",
                 "preview_sketch",
+                "sketch_conflict",
                 "analysis.hatch",
             ]),
         ),
@@ -766,6 +948,12 @@ fn each_mode_changes_only_its_table() {
             true,
             ColorVision::Tritan,
             set(&[
+                "figure_axis_x",
+                "figure_axis_y",
+                "figure_axis_z",
+                "figure_ok",
+                "figure_warn",
+                "figure_conflict",
                 "surface_accent",
                 "mesh_accent",
                 "form_accent",
@@ -775,6 +963,7 @@ fn each_mode_changes_only_its_table() {
                 "construction_geom",
                 "glyph_text",
                 "preview_sketch",
+                "sketch_conflict",
                 "analysis.hatch",
             ]),
         ),
@@ -838,13 +1027,125 @@ fn validation_badges_are_distinct_and_readable_in_every_mode() {
             if distance < FLOOR {
                 failures.push(format!("{mode:?} dark={dark} validation fills: {distance:.2}"));
             }
-            let contrast = crate::theme::contrast_ratio(t.form_success, t.form_success_fill);
+            let contrast = solidcraft_theme::contrast_ratio(t.form_success, t.form_success_fill);
             if contrast < 4.5 {
                 failures.push(format!("{mode:?} dark={dark} success contrast: {contrast:.2}"));
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every shipped theme draws sketch dimensions in a colour of their own (#7861): apart from the
+/// sketch curves, construction lines, the conflict red and the hover and selection accent, and
+/// readable on the viewport — a driving value as text, a driven one as a dimmed line. The
+/// two-colour themes (1-bit) tell them apart by shape alone.
+#[test]
+fn shipped_themes_draw_dimensions_in_their_own_readable_colour() {
+    crate::test_support::host_data();
+    use crate::test_support::is_two_colour;
+    use crate::theme_files::{builtin, resolve};
+    use solidcraft_theme::contrast_ratio;
+    let themes = [("light", Tokens::light()), ("dark", Tokens::dark())]
+        .into_iter()
+        .map(|(id, t)| (id.to_string(), t))
+        .chain(builtin().iter().filter(|f| !is_two_colour(&f.id)).map(|f| (f.id.clone(), resolve(f))));
+    let mut failures = Vec::new();
+    for (id, t) in themes {
+        for (name, dim, min_contrast) in [("dimension", t.dimension, 4.5), ("dimension_driven", t.dimension_driven, 3.0)] {
+            for (ground, g) in [("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)] {
+                let c = contrast_ratio(dim, g);
+                if c < min_contrast {
+                    failures.push(format!("{id}: {name} on {ground}: contrast {c:.2}"));
+                }
+            }
+            let others = [
+                ("sketch", t.sketch),
+                ("sketch_fixed", t.sketch_fixed),
+                ("sketch_locked", t.sketch_locked),
+                ("sketch_projected", t.sketch_projected),
+                ("sketch_construction", t.sketch_construction),
+                ("error", t.error),
+                ("accent", t.accent),
+            ];
+            for (other, o) in others {
+                let d = normal(rgb(dim), rgb(o));
+                if d < FLOOR {
+                    failures.push(format!("{id}: {name} vs {other}: {d:.1}"));
+                }
+            }
+        }
+        let d = normal(rgb(t.dimension), rgb(t.dimension_driven));
+        if d < FLOOR {
+            failures.push(format!("{id}: dimension vs dimension_driven: {d:.1}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Why a sketch group's curves in `sketch_group` would not stand apart in `t`: too little contrast
+/// on the view's ground, or too close to another kind of sketch line or to the dimensions.
+fn group_colour_faults(t: &Tokens) -> Vec<String> {
+    let mut out = Vec::new();
+    for (ground, g) in [("viewport_top", t.viewport_top), ("viewport_bottom", t.viewport_bottom)] {
+        let c = solidcraft_theme::contrast_ratio(t.sketch_group, g);
+        if c < 3.0 {
+            out.push(format!("sketch_group on {ground}: contrast {c:.2}"));
+        }
+    }
+    for (other, o) in [
+        ("sketch", t.sketch),
+        ("sketch_fixed", t.sketch_fixed),
+        ("sketch_locked", t.sketch_locked),
+        ("sketch_conflict", t.sketch_conflict),
+        ("sketch_projected", t.sketch_projected),
+        ("sketch_lost", t.sketch_lost),
+        ("sketch_construction", t.sketch_construction),
+        ("sketch_centerline", t.sketch_centerline),
+        ("dimension", t.dimension),
+    ] {
+        let d = normal(rgb(t.sketch_group), rgb(o));
+        if d < FLOOR {
+            out.push(format!("sketch_group vs {other}: {d:.1}"));
+        }
+    }
+    out
+}
+
+/// A group's curves (#4069) keep a colour of their own in every shipped theme.
+#[test]
+fn shipped_themes_draw_group_curves_in_their_own_readable_colour() {
+    crate::test_support::host_data();
+    use crate::test_support::is_two_colour;
+    use crate::theme_files::{builtin, resolve};
+    let themes = [("light", Tokens::light()), ("dark", Tokens::dark())]
+        .into_iter()
+        .map(|(id, t)| (id.to_string(), t))
+        .chain(builtin().iter().filter(|f| !is_two_colour(&f.id)).map(|f| (f.id.clone(), resolve(f))));
+    let failures: Vec<String> = themes.flat_map(|(id, t)| group_colour_faults(&t).into_iter().map(move |f| format!("{id}: {f}"))).collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
+    crate::test_support::host_data();
+    use crate::theme_files::{OptionValue, builtin, resolve_with};
+    let onyx = builtin().iter().find(|theme| theme.id == "onyx").unwrap();
+    for (foreground, gold, driven) in [("vibrant", [255, 209, 102], [255, 177, 102])] {
+        let values = std::collections::BTreeMap::<String, OptionValue>::new();
+        let t = resolve_with(onyx, &values);
+        assert_eq!(rgb(t.dimension), gold, "{foreground}: retain authored dimensions");
+        assert_eq!(rgb(t.dimension_driven), driven, "{foreground}: retain authored driven dimensions");
+        for construction in [t.sketch_construction, t.sketch_centerline] {
+            assert_eq!(rgb(construction), [181, 183, 184], "{foreground}: construction stays grey");
+            for dimension in [t.dimension, t.dimension_driven] {
+                assert!(normal(rgb(dimension), rgb(construction)) >= FLOOR, "{foreground}: dimensions remain distinct");
+            }
+            for ground in [t.viewport_top, t.viewport_bottom] {
+                assert!(solidcraft_theme::contrast_ratio(construction, ground) >= 3.0, "{foreground}: readable construction lines");
+            }
+        }
+    }
 }
 
 #[test]
@@ -871,30 +1172,32 @@ fn the_shader_gets_the_modes_colours_and_its_stripes() {
 #[test]
 fn the_sections_messages_are_in_every_catalog() {
     let load = |text: &str| -> serde_json::Map<String, serde_json::Value> { serde_json::from_str(text).unwrap() };
-    let english = load(include_str!("../../../assets/locales/en.json"));
+    let english = load(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")));
     let ids: Vec<&str> = ColorVision::ALL
         .into_iter()
         .flat_map(|m| [m.label_id(), m.help_id()])
-        .chain(crate::ui_kit::COLOUR_VISION_SAMPLE)
+        .chain(crate::prefs::figures::COLOUR_VISION_SAMPLE)
         .chain(["ui.colour_vision", "ui.colour_vision_mode", "ui.colour_vision_sample", "ui.colour_vision_note"])
         .collect();
     for (lang, text) in [
-        ("cs", include_str!("../../../assets/locales/cs.json")),
-        ("da", include_str!("../../../assets/locales/da.json")),
-        ("de", include_str!("../../../assets/locales/de.json")),
-        ("ja", include_str!("../../../assets/locales/ja.json")),
-        ("ko", include_str!("../../../assets/locales/ko.json")),
-        ("pl", include_str!("../../../assets/locales/pl.json")),
-        ("ru", include_str!("../../../assets/locales/ru.json")),
-        ("zh", include_str!("../../../assets/locales/zh.json")),
+        ("cs", include_str!(concat!(env!("OUT_DIR"), "/locales/cs.json"))),
+        ("da", include_str!(concat!(env!("OUT_DIR"), "/locales/da.json"))),
+        ("de", include_str!(concat!(env!("OUT_DIR"), "/locales/de.json"))),
+        ("ja", include_str!(concat!(env!("OUT_DIR"), "/locales/ja.json"))),
+        ("ko", include_str!(concat!(env!("OUT_DIR"), "/locales/ko.json"))),
+        ("nb", include_str!(concat!(env!("OUT_DIR"), "/locales/nb.json"))),
+        ("pl", include_str!(concat!(env!("OUT_DIR"), "/locales/pl.json"))),
+        ("ru", include_str!(concat!(env!("OUT_DIR"), "/locales/ru.json"))),
+        ("zh", include_str!(concat!(env!("OUT_DIR"), "/locales/zh.json"))),
     ] {
         let catalog = load(text);
         for id in &ids {
             let (Some(en), Some(here)) = (english.get(*id), catalog.get(*id)) else {
                 panic!("{lang}: missing message {id} (English: {})", english.contains_key(*id));
             };
-            // Danish uses the same established names for these colour-vision modes.
-            let shared_name = lang == "da" && ["ui.colour_vision_deutan", "ui.colour_vision_protan", "ui.colour_vision_tritan"].contains(id);
+            // Danish and Norwegian use the same established names for these colour-vision modes.
+            let shared_name =
+                matches!(lang, "da" | "nb") && ["ui.colour_vision_deutan", "ui.colour_vision_protan", "ui.colour_vision_tritan"].contains(id);
             assert!(lang == "de" || shared_name || here != en, "{lang}: {id} is the English text {en}");
         }
     }
@@ -956,6 +1259,92 @@ fn ui_prefs_sets_each_mode_and_refuses_anything_else() {
 /// Random values (fixed seed): strings near the four ids and far from them, numbers, nesting.
 /// `ui.prefs` takes exactly the four ids and refuses the rest without a change; saved
 /// preferences load every value, unknown ones as Off. Nothing panics.
+/// The section previews the mode being chosen (#7152): the sample's lines take that mode's
+/// colours. The status chips beside it keep theirs in every mode.
+#[test]
+fn the_sample_previews_the_mode_being_chosen() {
+    for base in ["light", "dark"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        crate::prefs::control(&mut h.app, &json!({"theme":base,"language":"en","open":"Interface"})).unwrap();
+        h.frames(3);
+        for mode in ColorVision::ALL {
+            let handle = format!("prefs:color_vision:{}", mode.id());
+            crate::prefs::reveal_preference(&mut h, &handle);
+            h.step(&json!({"click":{"handle":handle}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.preferences.color_vision, mode, "the real Appearance segments edit the preference");
+            crate::prefs::reveal_preference(&mut h, "prefs:colour_vision_samples");
+            let (want, off) = (Tokens::get_in(mode), Tokens::get_in(ColorVision::Off));
+            if mode != ColorVision::Off {
+                assert!(
+                    want.axis_x != off.axis_x || want.sketch_locked != off.sketch_locked,
+                    "{base} {mode:?}: axis X or locked sketch geometry must differ from Off"
+                );
+            }
+            // The shared painter clips each figure to its fitted cell. Isolate those actual
+            // page shapes by that clip, preserving their order and geometry. Cropping the whole
+            // page still tessellates unrelated atlas content, which requires its real textures.
+            // Rounded vector shapes also use atlas-backed discs, so retain the rendered page's atlas.
+            let textures = std::collections::HashMap::from([(egui::TextureId::default(), h.ctx.fonts(|fonts| fonts.image()))]);
+            let images: Vec<_> = (0..6)
+                .map(|i| {
+                    let cell = crate::scenario::rect_of(&format!("prefs:colour_vision_sample:{i}")).unwrap();
+                    let artwork: Vec<_> = h
+                        .shapes
+                        .iter()
+                        .filter(|shape| shape.clip_rect.min.distance(cell.min) < 0.01 && shape.clip_rect.max.distance(cell.max) < 0.01)
+                        .cloned()
+                        .collect();
+                    assert!(!artwork.is_empty(), "{base} {mode:?}: sample {i} has actual cell-clipped artwork");
+                    crate::ui_kit::raster_test_shapes(&h.ctx, artwork, 1.0, cell, &textures)
+                })
+                .collect();
+            let near = |actual: [u8; 4], expected: egui::Color32| actual.into_iter().zip(expected.to_array()).all(|(a, b)| a.abs_diff(b) <= 2);
+            let pixel = |i: usize, x, y, colour| {
+                assert!(
+                    near(images[i].get_pixel(x, y).0, colour),
+                    "{base} {mode:?}: sample {i} pixel {x},{y} must be {colour:?}, got {:?}",
+                    images[i].get_pixel(x, y)
+                );
+            };
+            pixel(0, 42, 22, want.sketch_locked);
+            pixel(1, 42, 22, want.sketch_projected);
+            pixel(2, 40, 34, want.axis_x);
+            pixel(2, 14, 20, want.axis_y);
+            // The canonical bends are dashed. Require visible runs in each semantic colour.
+            for (colour, y) in [(want.bend_up, 14), (want.bend_down, 30)] {
+                assert!((12..72).any(|x| near(images[3].get_pixel(x, y).0, colour)), "{base} {mode:?}: bend stroke {colour:?}");
+            }
+            pixel(4, 18, 18, solidcraft_theme::srgb(want.analysis.draft[0]));
+            pixel(4, 40, 18, solidcraft_theme::srgb(want.analysis.draft[1]));
+            pixel(4, 2, 2, want.figure_ground);
+            let negative = solidcraft_theme::srgb(want.analysis.draft[2]);
+            let hatch = solidcraft_theme::srgb(want.analysis.draft[2].map(|c| c * 0.6));
+            let draft = &images[4];
+            let band: Vec<_> = (54..74).flat_map(|x| (24..34).map(move |y| draft.get_pixel(x, y).0)).collect();
+            assert!(band.iter().any(|p| near(*p, negative)), "{base} {mode:?}: Draft retains its negative analysis colour");
+            assert!(band.iter().any(|p| near(*p, hatch)), "{base} {mode:?}: Draft hatching is visible, including Off");
+            // Both diagonals must be visible inside the error box; a blank rounded box fails.
+            for (x, y) in [(38, 19), (46, 18), (38, 25), (46, 25)] {
+                pixel(5, x, y, want.error);
+            }
+            pixel(5, 24, 22, want.timeline_item_error);
+            let area = crate::scenario::rect_of("prefs:colour_vision_samples").unwrap();
+            let page = crate::scenario::rect_of("prefs:page_body").unwrap();
+            assert!(page.expand(1.0).contains_rect(area));
+            for i in 0..6 {
+                let cell = crate::scenario::rect_of(&format!("prefs:colour_vision_sample:{i}")).unwrap();
+                assert!(area.contains_rect(cell));
+                assert_eq!(cell.size(), egui::vec2(84.0, 44.0));
+            }
+            assert_eq!(crate::scenario::rects("prefs:status_sample:").len(), 4);
+        }
+        crate::prefs::control(&mut h.app, &json!({"button":"cancel"})).unwrap();
+        assert_eq!(h.app.preferences.color_vision, ColorVision::Off);
+    }
+}
+
 #[test]
 fn random_values_never_panic_and_only_the_four_ids_are_taken() {
     fn value(next: &mut impl FnMut() -> u64, depth: u32) -> serde_json::Value {
@@ -1032,4 +1421,25 @@ fn cancel_puts_the_mode_back_ok_keeps_it_and_restore_defaults_resets_interface_o
     control(&mut app, json!({"button": "defaults"}));
     assert_eq!(app.preferences.color_vision, ColorVision::Off);
     control(&mut app, json!({"button": "ok"}));
+}
+
+/// #975: the Curvature Map reads from flat to tight with hue lost too. Along the shader's two
+/// blends its lightness rises the whole way, and each quarter of the scale is a clear step, for
+/// normal vision and each simulated loss. The former blue, green, red scale rose and fell.
+#[test]
+fn the_curvature_scale_lightens_steadily_for_every_eye() {
+    let c = Tokens::light().analysis.curvature;
+    // Flat to middle over the first half, middle to tight over the second, as the shader mixes.
+    let at = |t: f64| -> Rgb8 {
+        let (a, b, u) = if t < 0.5 { (c[0], c[1], t * 2.0) } else { (c[1], c[2], t * 2.0 - 1.0) };
+        std::array::from_fn(|k| ((f64::from(a[k]) + (f64::from(b[k]) - f64::from(a[k])) * u) * 255.0).round().clamp(0.0, 255.0) as u8)
+    };
+    for eye in [Eye::Normal, Eye::Protan, Eye::Deutan, Eye::Tritan] {
+        let labs: Vec<V3> = (0..=4).map(|i| lab(simulate(at(f64::from(i) / 4.0), eye, Instrument::Machado))).collect();
+        for w in labs.windows(2) {
+            assert!(w[1][0] > w[0][0], "{eye:?}: the lightness falls along the scale: {labs:?}");
+            let step = de2000(w[0], w[1]);
+            assert!(step >= 10.0, "{eye:?}: a quarter of the scale is only {step:.1} apart: {labs:?}");
+        }
+    }
 }

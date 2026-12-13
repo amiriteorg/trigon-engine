@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use solidcraft_render::job::{
-    Admission, CancelToken, ErrorCode, Glimpse, ImageExecutor, ImageRequest, ImageWork, JobError, Phase, Progress, TaskPoll,
+    Admission, CancelToken, ErrorCode, ImageExecutor, ImageRequest, ImageWork, ImageWorkPreview, JobError, JobOptions, Phase, Progress, TaskPoll,
 };
 use solidcraft_render::{
     Availability, ExecutorDescriptor, ExecutorId, ProductScene, RenderFeature, RenderFormat, RenderLimits, RenderMode, RenderOperation,
@@ -20,12 +20,8 @@ use crate::env::Environment;
 use crate::gpu::{Gpu, Settings, Tracer, gpu_bytes};
 use crate::{Error, bvh, scene};
 
-/// Samples per pixel when a request names none.
-pub const DEFAULT_SAMPLES: u32 = 128;
 /// Most samples per pixel a request may ask for.
 pub const MAX_SAMPLES: u32 = 65_536;
-/// Bounces after the first hit.
-pub const DEFAULT_BOUNCES: u32 = 8;
 /// Host-memory admission per job (scene, hierarchy, upload copies, read-back and PNG).
 pub const MAX_JOB_BYTES: u64 = 384 * 1024 * 1024;
 /// Pixel-samples submitted between two waits (bounds a step's latency and cancellation).
@@ -122,23 +118,27 @@ impl ImageExecutor for PathTraceExecutor {
         })
     }
 
-    fn admit(&self, scene: &ProductScene, request: &ImageRequest) -> solidcraft_render::job::Result<Admission> {
+    /// The image so far is shown twice while it clears: at a quarter and at half of its samples
+    /// (the host publishes at most two checkpoints).
+    fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+        (options.samples >= 2).then_some(options.samples)
+    }
+
+    fn sparse_preview_passes(&self, options: JobOptions) -> Option<[u32; 2]> {
+        Some(checkpoints(options.samples)).filter(|[first, _]| *first > 0)
+    }
+
+    fn admit(&self, scene: &ProductScene, request: &ImageRequest, options: JobOptions) -> solidcraft_render::job::Result<Admission> {
         let gpu = self.device()?;
         let invalid = |m: &str| JobError::new(ErrorCode::InvalidRequest, m);
         if !request.camera.is_valid() {
             return Err(invalid("invalid image camera"));
         }
-        if request.samples.is_some_and(|n| !(1..=MAX_SAMPLES).contains(&n)) {
+        if !(1..=MAX_SAMPLES).contains(&options.samples) {
             return Err(invalid("samples must be 1..=65536"));
         }
-        if !request.exposure_ev.is_finite() || !(-32.0..=32.0).contains(&request.exposure_ev) {
+        if !options.exposure_ev.is_finite() || !(-32.0..=32.0).contains(&options.exposure_ev) {
             return Err(invalid("exposure must be finite and in [-32, 32]"));
-        }
-        if !request.environment_intensity.is_finite() || !(0.0..=100.0).contains(&request.environment_intensity) {
-            return Err(invalid("environment intensity must be finite and in [0, 100]"));
-        }
-        if !request.environment_rotation.is_finite() || request.environment_rotation.abs() > 1e6 {
-            return Err(invalid("environment rotation must be finite"));
         }
         let limits = self.limits();
         let (w, h) = (u64::from(request.width), u64::from(request.height));
@@ -185,6 +185,11 @@ impl ImageExecutor for PathTraceExecutor {
         Ok(Admission {
             triangles: t,
             face_appearances: faces,
+            projected_pixel_tests: None,
+            estimated_work_units: None,
+            caustic_work: None,
+            cpu_workers: None,
+            host_memory: None,
             geometry_bytes: geometry,
             pixel_scratch_bytes: pixel_scratch,
             preparation_bytes: preparation,
@@ -193,20 +198,49 @@ impl ImageExecutor for PathTraceExecutor {
         })
     }
 
-    fn begin(&self, scene: ProductScene, request: ImageRequest, cancel: CancelToken) -> solidcraft_render::job::Result<Box<dyn ImageWork>> {
+    fn begin(
+        &self,
+        scene: ProductScene,
+        request: ImageRequest,
+        options: JobOptions,
+        cancel: CancelToken,
+    ) -> solidcraft_render::job::Result<Box<dyn ImageWork>> {
         cancel.check()?;
         let gpu = self.device()?.clone();
-        let samples = request.samples.unwrap_or(DEFAULT_SAMPLES);
+        let samples = options.samples;
         let pixels = u64::from(request.width) * u64::from(request.height);
         let per_step = (PIXEL_SAMPLES_PER_STEP / pixels.max(1)).clamp(1, u64::from(MAX_SAMPLES)) as u32;
-        Ok(Box::new(Work { gpu, environment: self.environment.clone(), request, cancel, samples, per_step, stage: Stage::Prepare(Box::new(scene)) }))
+        let checkpoints = if self.preview_samples(options).is_some() { checkpoints(samples) } else { [0, 0] };
+        Ok(Box::new(Work {
+            gpu,
+            environment: self.environment.clone(),
+            request,
+            options,
+            cancel,
+            samples,
+            per_step,
+            checkpoints: checkpoints.into_iter().filter(|pass| *pass != 0).collect(),
+            preview: None,
+            stage: Stage::Prepare(Box::new(scene)),
+        }))
     }
+}
+
+/// The passes the image so far is published at: a quarter and half of `samples`, each before
+/// the last pass, the second left out (0) when it is not after the first.
+fn checkpoints(samples: u32) -> [u32; 2] {
+    if samples < 2 {
+        return [0, 0];
+    }
+    let first = (samples / 4).max(1);
+    let second = samples / 2;
+    [first, if second > first && second < samples { second } else { 0 }]
 }
 
 enum Stage {
     Prepare(Box<ProductScene>),
     Trace(Box<Tracer>),
-    /// The developed image, shown as the last glimpse, to encode next.
+    /// The developed image, to encode next.
     Encode(Vec<u8>),
     Done,
 }
@@ -215,9 +249,14 @@ struct Work {
     gpu: Arc<Gpu>,
     environment: Arc<Environment>,
     request: ImageRequest,
+    options: JobOptions,
     cancel: CancelToken,
     samples: u32,
     per_step: u32,
+    /// The passes still to publish the image so far at, in order.
+    checkpoints: std::collections::VecDeque<u32>,
+    /// The image so far, for the host to take ([`ImageWork::take_preview`]).
+    preview: Option<ImageWorkPreview>,
     stage: Stage,
 }
 
@@ -227,11 +266,11 @@ impl Work {
             camera: self.request.camera,
             width: self.request.width,
             height: self.request.height,
-            max_bounces: DEFAULT_BOUNCES,
-            seed: 0,
-            exposure_ev: self.request.exposure_ev,
-            environment_rotation: self.request.environment_rotation,
-            environment_intensity: self.request.environment_intensity,
+            max_bounces: self.options.max_depth,
+            seed: self.options.seed,
+            exposure_ev: self.options.exposure_ev,
+            environment_rotation: 0.0,
+            environment_intensity: 1.0,
             background: self.request.background,
             transparent_background: self.request.transparent_background,
             sample_clamp: 0.0,
@@ -243,6 +282,10 @@ impl Work {
 }
 
 impl ImageWork for Work {
+    fn take_preview(&mut self) -> Option<ImageWorkPreview> {
+        self.preview.take()
+    }
+
     fn step(&mut self, _units: usize) -> solidcraft_render::job::Result<TaskPoll> {
         self.cancel.check()?;
         match std::mem::replace(&mut self.stage, Stage::Done) {
@@ -260,13 +303,21 @@ impl ImageWork for Work {
             Stage::Trace(mut tracer) => {
                 let remaining = self.samples.saturating_sub(tracer.samples());
                 if remaining > 0 {
-                    tracer.sample(remaining.min(self.per_step)).map_err(job_error)?;
+                    // Never past the next checkpoint: the host takes the image so far at exactly
+                    // its scheduled pass.
+                    let to_checkpoint = self.checkpoints.front().map_or(remaining, |pass| pass.saturating_sub(tracer.samples()).max(1));
+                    tracer.sample(remaining.min(self.per_step).min(to_checkpoint)).map_err(job_error)?;
                     let done = tracer.samples();
                     let progress = Progress { phase: Phase::Running, done: u64::from(done), total: u64::from(self.samples) };
-                    // The image so far, to watch it clear (not yet denoised: that is the end's).
-                    let rgba = tracer.rgba8().map_err(job_error)?;
+                    if self.checkpoints.front() == Some(&done) {
+                        self.checkpoints.pop_front();
+                        // The image so far, to watch it clear (not yet denoised: that is the end's).
+                        let rgba = tracer.rgba8().map_err(job_error)?;
+                        let png = encode_png(self.request.width, self.request.height, &rgba).map_err(job_error)?;
+                        self.preview = Some(ImageWorkPreview { png, samples_per_pixel: done });
+                    }
                     self.stage = Stage::Trace(tracer);
-                    return Ok(TaskPoll::Glimpse(progress, Glimpse { width: self.request.width, height: self.request.height, rgba }));
+                    return Ok(TaskPoll::Pending(progress));
                 }
                 if tracer.settings().denoise {
                     tracer.denoise().map_err(job_error)?;
@@ -274,10 +325,8 @@ impl ImageWork for Work {
                 let rgba = tracer.rgba8().map_err(job_error)?;
                 drop(tracer);
                 self.cancel.check()?;
-                // The finished image shows while it is encoded, and stays shown after.
-                self.stage = Stage::Encode(rgba.clone());
-                let progress = Progress { phase: Phase::Encoding, done: u64::from(self.samples), total: u64::from(self.samples) };
-                Ok(TaskPoll::Glimpse(progress, Glimpse { width: self.request.width, height: self.request.height, rgba }))
+                self.stage = Stage::Encode(rgba);
+                Ok(TaskPoll::Pending(Progress { phase: Phase::Encoding, done: u64::from(self.samples), total: u64::from(self.samples) }))
             }
             Stage::Encode(rgba) => {
                 self.cancel.check()?;

@@ -52,7 +52,7 @@ fn sweep(brand: Brand, language: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut h = Harness::new();
     let mut session = Session::default();
     session.run_script(&solidcraft_engine::sample::script()).unwrap();
-    h.app = SolveApp::new(session, Services::default()).with_brand(brand);
+    h.app = Box::new(SolveApp::new(session, Services::default()).with_brand(brand));
     h.app.preferences.language = language.into();
     let mut seen = BTreeMap::new();
     h.app.home.open = true;
@@ -123,8 +123,8 @@ fn the_default_brand_keeps_solidcrafts_texts() {
     assert!(has("window", "SolidCraft"), "{:#?}", seen.get("window"));
     assert!(has("help menu", "About SolidCraft"), "{:#?}", seen.get("help menu"));
     assert!(has("about", "About SolidCraft"), "{:#?}", seen.get("about"));
-    assert!(has("preferences Interface", "How SolidCraft looks and where its parts sit."), "{:#?}", seen.get("preferences Interface"));
-    assert!(has("preferences Interface", "SolidCraft 95"), "the built-in theme keeps its name");
+    // Upstream split Interface into Appearance and Layout; the themes are on Appearance.
+    assert!(has("preferences Appearance", "SolidCraft 95"), "the built-in theme keeps its name: {:#?}", seen.get("preferences Appearance"));
     assert!(seen.values().all(|t| !t.iter().any(|t| t.contains("Trigon"))));
     assert_eq!(newer_release(&Brand::default()).name, "SolidCraft v999.0.0");
 }
@@ -138,16 +138,16 @@ fn catalog_messages_follow_the_apps_brand() {
     let app = app.with_brand(trigon(Features::default()));
     assert_eq!(app.tr("update.up_to_date"), "Trigon is up to date.");
     assert_eq!(app.tr_label("About SolidCraft"), "About Trigon");
-    assert_eq!(crate::i18n::tr("update.up_to_date"), "SolidCraft is up to date.");
+    assert_eq!(solidcraft_ui_text::tr_by_id("update.up_to_date"), "SolidCraft is up to date.");
     {
         let _product = crate::i18n::product_scope(crate::i18n::intern_product("Trigon"));
-        assert_eq!(crate::i18n::format("update.available", &[("version", "1.0")]), "Trigon 1.0 is available");
+        assert_eq!(solidcraft_ui_text::format("update.available", &[("version", "1.0")]), "Trigon 1.0 is available");
     }
-    assert_eq!(crate::i18n::format("update.available", &[("version", "1.0")]), "SolidCraft 1.0 is available");
+    assert_eq!(solidcraft_ui_text::format("update.available", &[("version", "1.0")]), "SolidCraft 1.0 is available");
     assert_eq!(crate::i18n::intern_product("SolidCraft"), None);
     // Text that is not a catalog message (a design's name) is never changed.
     let _product = crate::i18n::product_scope(crate::i18n::intern_product("Trigon"));
-    assert_eq!(crate::i18n::tr_label("SolidCraft bracket"), "SolidCraft bracket");
+    assert_eq!(solidcraft_ui_text::tr_label("SolidCraft bracket"), "SolidCraft bracket");
 }
 
 /// A host may switch off update checks and Report a bug: no Report button, no Help menu item,
@@ -176,7 +176,7 @@ fn switched_off_features_are_gone() {
     h.call("ui.prefs", json!({"open": "General"}));
     h.frames(2);
     let general = painted(&mut h);
-    let updates = crate::i18n::Locale::for_language("en").text("prefs.updates");
+    let updates = solidcraft_ui_text::Locale::for_language("en").text("prefs.updates");
     assert!(!general.contains(updates), "{general:#?}");
 }
 

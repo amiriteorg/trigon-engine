@@ -43,6 +43,18 @@ pub fn route(path: &str) -> WriteTo {
     }
 }
 
+/// A design save needs a persistent destination. Disk handles are resolved by
+/// the asynchronous writer, including handles recalled from IndexedDB.
+pub fn design_save_route(path: &str) -> Result<WriteTo, &'static str> {
+    let target = route(path);
+    let valid = match target {
+        WriteTo::Opfs => path.strip_prefix(OPFS_PREFIX).is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        WriteTo::Disk | WriteTo::Download => true,
+        WriteTo::Memory => false,
+    };
+    if valid { Ok(route(path)) } else { Err("this browser cannot keep a design at that path; use Save As to choose a file") }
+}
+
 /// The engine path of the design `name` kept under handle `id`.
 pub fn path(id: &str, name: &str) -> String {
     format!("{PREFIX}{id}/{name}")
@@ -52,6 +64,42 @@ pub fn path(id: &str, name: &str) -> String {
 pub fn parse(path: &str) -> Option<(&str, &str)> {
     let (id, name) = path.strip_prefix(PREFIX)?.split_once('/')?;
     (!id.is_empty() && !name.is_empty() && !name.contains('/')).then_some((id, name))
+}
+
+/// The pairs of recent designs on the computer that may be one file: the browser hands out a new
+/// handle (and so a new id) each time a file is picked, so only the handles can tell. Two
+/// entries can only be one file when they have the same name; the earlier entry comes first.
+pub fn same_name_pairs(recent: &[String]) -> Vec<(String, String)> {
+    let disk: Vec<(&str, &str)> = recent.iter().filter_map(|p| parse(p)).collect();
+    let mut pairs = Vec::new();
+    for (i, (first, name)) in disk.iter().enumerate() {
+        for (second, other) in &disk[i + 1..] {
+            if name == other && first != second {
+                pairs.push((first.to_string(), second.to_string()));
+            }
+        }
+    }
+    pairs
+}
+
+/// The recent designs to drop because an earlier (newer) entry names the same file on the
+/// computer (#23033), each with the entry that stays: (kept, repeat). `same` says whether two
+/// handle ids (as [`same_name_pairs`] gives them) are one file.
+pub fn same_file_repeats(recent: &[String], same: impl Fn(&str, &str) -> bool) -> Vec<(String, String)> {
+    let mut kept: Vec<(&str, &String)> = Vec::new();
+    let mut repeats = Vec::new();
+    for p in recent {
+        let Some((id, _)) = parse(p) else { continue };
+        if kept.iter().any(|(k, _)| *k == id) {
+            // The same path twice: the list itself never keeps a path twice.
+            continue;
+        }
+        match kept.iter().find(|(k, _)| same(k, id)) {
+            Some((_, first)) => repeats.push(((*first).clone(), p.clone())),
+            None => kept.push((id, p)),
+        }
+    }
+    repeats
 }
 
 /// A handle id from the time and a random number.
@@ -114,10 +162,86 @@ pub fn opens_design(extensions: &[&str]) -> bool {
     extensions.is_empty() || extensions.iter().any(|e| solidcraft_engine::io::DESIGN_EXTS.contains(e))
 }
 
-/// The file type a Save As dialog offers for `name`: (description, MIME type, extension).
-pub fn save_type(name: &str) -> (&'static str, &'static str, &'static str) {
-    let json = std::path::Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    if json { ("Plain JSON design", "application/json", ".json") } else { ("SolidCraft design", "application/octet-stream", ".solidcraft") }
+/// Where an Open for `extensions` (what the command reads; `&[]`: anything) is answered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OpenRoute {
+    /// The browser's open dialog for a design: the file keeps its handle, so Save writes back.
+    Disk,
+    /// The "Files in this browser" window, where the browser can't open a design from the disk.
+    Panel,
+    /// A plain file input that offers these types: the file is read into the engine's files and
+    /// the command runs on it (Insert DXF or SVG, images, meshes, imported settings).
+    Upload,
+}
+
+/// Choose how an Open for `extensions` asks for its file; `api`: the browser can open a file
+/// from the disk and keep its handle.
+pub fn open_route(api: bool, extensions: &[&str]) -> OpenRoute {
+    match (opens_design(extensions), api) {
+        (true, true) => OpenRoute::Disk,
+        (true, false) => OpenRoute::Panel,
+        (false, _) => OpenRoute::Upload,
+    }
+}
+
+/// The `accept` list of a file input for `extensions` (with or without their dot): ".dxf,.svg".
+pub fn accept_list(extensions: &[&str]) -> String {
+    let list: Vec<String> = extensions
+        .iter()
+        .map(|e| e.trim().trim_start_matches('.'))
+        .filter(|e| !e.is_empty())
+        .map(|e| format!(".{}", e.to_ascii_lowercase()))
+        .collect();
+    list.join(",")
+}
+
+/// The `accept` of a file input for `extensions` on this device (`apple_touch`: an iPhone or
+/// iPad). The picker there offers only files of a type the system knows from the list and greys
+/// out the rest, `.solidcraft` designs among them, since no system type has that extension
+/// (#6977). So it offers every file there, and the opener checks what it gets.
+pub fn input_accept(extensions: &[&str], apple_touch: bool) -> String {
+    if apple_touch { String::new() } else { accept_list(extensions) }
+}
+
+/// The extensions the disk picker offers (`showOpenFilePicker`), dotted: everything the browser
+/// build opens, from the format registry, designs first (its first row). The picker
+/// refuses its whole call for one extension outside the File System Access rule ("validate a
+/// suffix": a leading dot, no dot at the end, at most 16 long, only ASCII letters, digits, `+` and
+/// `.`), so such an extension (`.kicad_pcb`) is left out; the picker's "All files" still reaches it.
+pub fn picker_extensions() -> Vec<String> {
+    let suffix_ok =
+        |s: &str| s.starts_with('.') && !s.ends_with('.') && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.');
+    solidcraft_engine::io::formats::open_extensions(true).into_iter().map(|e| format!(".{e}")).filter(|e| suffix_ok(e)).collect()
+}
+
+/// The browser runs on an iPhone or iPad (every browser there is WebKit), from its
+/// `navigator.userAgent` and `navigator.maxTouchPoints`. iPadOS presents itself as a Mac; only its
+/// touch screen tells them apart.
+pub fn apple_touch(user_agent: &str, touch_points: i32) -> bool {
+    ["iPhone", "iPad", "iPod"].iter().any(|d| user_agent.contains(d)) || (user_agent.contains("Macintosh") && touch_points > 1)
+}
+
+/// The largest file an upload for `extensions` reads: images go into a canvas, which has a size
+/// limit, so a bigger one is refused before it is read. `None`: the importer checks the file.
+pub fn upload_limit(extensions: &[&str]) -> Option<usize> {
+    let image = |e: &&str| ["png", "jpg", "jpeg"].contains(&e.trim_start_matches('.').to_ascii_lowercase().as_str());
+    (!extensions.is_empty() && extensions.iter().all(image)).then_some(solidcraft_engine::doc::canvas::MAX_CANVAS_BYTES)
+}
+
+/// The file type a Save As dialog offers for `name`: (description, MIME type, extension). A
+/// design is `.sc` unless the name already has another design extension, which it keeps: a
+/// linked design file (`.scprt`, `.scasm`) is described by what it holds, as the desktop
+/// packages describe it.
+pub fn save_type(name: &str) -> (&'static str, &'static str, String) {
+    let ext = std::path::Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("json") => ("Plain JSON design", "application/json", ".json".into()),
+        Some("scprt") => ("SolidCraft Part", "application/octet-stream", ".scprt".into()),
+        Some("scasm") => ("SolidCraft Assembly", "application/octet-stream", ".scasm".into()),
+        Some("scdwg") => ("SolidCraft Drawing", "application/octet-stream", ".scdwg".into()),
+        Some(e) if solidcraft_engine::io::is_design_ext(e) => ("SolidCraft design", "application/octet-stream", format!(".{e}")),
+        _ => ("SolidCraft design", "application/octet-stream", format!(".{}", solidcraft_engine::io::DESIGN_EXT)),
+    }
 }
 
 /// Is this a cancelled dialog (the browser's `AbortError`)? Not an error to show.
@@ -125,22 +249,60 @@ pub fn is_abort(error_name: &str) -> bool {
     error_name == "AbortError"
 }
 
+/// Why a design stored in the browser can't take the name `name` (trimmed), if it can't: a name
+/// with a slash, `.` or `..` (which the browser's storage refuses), or one SolidCraft keeps for its
+/// own files: `reserved` (the recovered design) and the kept copies.
+pub fn stored_name_refusal(name: &str, reserved: &[&str]) -> Option<String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.len() > 200 {
+        return Some("give a file name without slashes".into());
+    }
+    if name == "." || name == ".." {
+        return Some(format!("`{name}` is not a file name"));
+    }
+    if reserved.contains(&name) || crate::keep::parse_name(name).is_some() {
+        return Some(format!("`{name}` is a name SolidCraft keeps for its own files"));
+    }
+    None
+}
+
+/// Does a stored-design rename still being stored (`pending`, as old and new names) involve `name`?
+fn renaming(pending: &[(String, String)], name: &str) -> bool {
+    pending.iter().any(|(from, to)| from == name || to == name)
+}
+
+/// Why renaming `from` to `to` must wait, if it must: a rename still being stored has one of
+/// them as its old or new name. Two renames to one new name would store both under it and
+/// remove both originals.
+pub fn rename_waits(pending: &[(String, String)], from: &str, to: &str) -> Option<String> {
+    if renaming(pending, to) {
+        return Some(format!("{to} is being renamed: try again in a moment"));
+    }
+    renaming(pending, from).then(|| format!("{from} is being renamed: try again in a moment"))
+}
+
+/// Why a save to the stored design `name` must wait, if it must: a rename still being stored has
+/// it as its old or new name. The save would bring back the old file after the rename removes
+/// it, or overwrite the copy.
+pub fn save_waits(pending: &[(String, String)], name: &str) -> Option<String> {
+    renaming(pending, name).then(|| format!("{name} is being renamed: save again in a moment"))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use web::*;
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use std::cell::{Cell, RefCell};
-    use std::collections::{HashMap, VecDeque};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::rc::Rc;
 
     use js_sys::{Array, Function, Object, Promise, Reflect};
     use solidcraft_engine::io::vfs;
     use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
     use wasm_bindgen_futures::{JsFuture, spawn_local};
-    use web_sys::{FileSystemFileHandle, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
+    use web_sys::{FileSystemFileHandle, FileSystemHandle, IdbDatabase, IdbObjectStore, IdbOpenDbRequest, IdbRequest, IdbTransactionMode};
 
-    use super::{HANDLE_MAX_AGE_MS, is_abort, make_id, opens_design, parse, path, plan_prune, save_type};
+    use super::{HANDLE_MAX_AGE_MS, is_abort, make_id, parse, path, picker_extensions, plan_prune, same_file_repeats, same_name_pairs, save_type};
     use crate::files::{Files, err, read_handle};
 
     const DB: &str = "solidcraft-disk-handles";
@@ -149,9 +311,6 @@ mod web {
     thread_local! {
         /// Handles picked or looked up in this session, by id.
         static HANDLES: RefCell<HashMap<String, FileSystemFileHandle>> = RefCell::new(HashMap::new());
-        /// Writes waiting for their turn (a file takes one writer at a time), latest per id.
-        static QUEUE: RefCell<VecDeque<(String, Vec<u8>)>> = const { RefCell::new(VecDeque::new()) };
-        static BUSY: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Why a dialog gave no file.
@@ -209,7 +368,7 @@ mod web {
         let options = Object::new();
         let _ = Reflect::set(&options, &"suggestedName".into(), &name.into());
         let (description, mime, extension) = save_type(name);
-        let _ = Reflect::set(&options, &"types".into(), &types(description, mime, extension));
+        let _ = Reflect::set(&options, &"types".into(), &types(description, mime, &extension));
         options
     }
 
@@ -294,7 +453,7 @@ mod web {
         let options = Object::new();
         let _ = Reflect::set(&options, &"multiple".into(), &JsValue::FALSE);
         let extensions = Array::new();
-        for e in [".solidcraft", ".solvecraft", ".json", ".step", ".stp", ".3mf", ".stl", ".obj", ".glb", ".gltf"] {
+        for e in picker_extensions() {
             extensions.push(&e.into());
         }
         let accept = Object::new();
@@ -315,36 +474,9 @@ mod web {
         p
     }
 
-    /// Does an Open for `extensions` use the browser's open dialog?
-    pub fn handles_open(extensions: &[&str]) -> bool {
-        supported() && opens_design(extensions)
-    }
-
     // ---- writing ------------------------------------------------------------------------
 
-    /// Queue what a command wrote to a disk path. Writes go one at a time; a newer write of the
-    /// same file replaces one still waiting.
-    pub fn enqueue(files: &Rc<Files>, path: &str, bytes: Vec<u8>) {
-        QUEUE.with(|q| {
-            let mut q = q.borrow_mut();
-            q.retain(|(p, _)| p != path);
-            q.push_back((path.to_string(), bytes));
-        });
-        if BUSY.with(|b| b.replace(true)) {
-            return;
-        }
-        let files = files.clone();
-        spawn_local(async move {
-            while let Some((path, bytes)) = QUEUE.with(|q| q.borrow_mut().pop_front()) {
-                if let Err(e) = write(&path, &bytes).await {
-                    files.failed_disk(&path, &e);
-                }
-            }
-            BUSY.with(|b| b.set(false));
-        });
-    }
-
-    async fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
+    pub async fn write(path: &str, bytes: &[u8]) -> Result<(), String> {
         let (id, name) = parse(path).ok_or("not a file on the computer")?;
         let handle = handle_for(id).await.map_err(|e| format!("{name}: {e}"))?;
         write_handle(&handle, bytes).await.map_err(|e| format!("{name}: {e}"))
@@ -352,11 +484,7 @@ mod web {
 
     async fn write_handle(handle: &FileSystemFileHandle, bytes: &[u8]) -> Result<(), String> {
         ensure_readwrite(handle).await?;
-        let w: web_sys::FileSystemWritableFileStream =
-            JsFuture::from(handle.create_writable()).await.map_err(err)?.dyn_into().map_err(|_| "no writable stream".to_string())?;
-        JsFuture::from(w.write_with_u8_array(bytes).map_err(err)?).await.map_err(err)?;
-        JsFuture::from(w.close()).await.map_err(err)?;
-        Ok(())
+        crate::files::write_handle(handle, bytes).await
     }
 
     async fn handle_for(id: &str) -> Result<FileSystemFileHandle, String> {
@@ -410,7 +538,7 @@ mod web {
 
     async fn open_db() -> Result<IdbDatabase, String> {
         let factory = web_sys::window().ok_or("no window")?.indexed_db().map_err(err)?.ok_or("this browser has no IndexedDB")?;
-        let request: IdbOpenDbRequest = factory.open_with_u32(DB, 1).map_err(err)?;
+        let request: IdbOpenDbRequest = factory.open_with_u32(&crate::channel::key(DB), 1).map_err(err)?;
         let target = request.clone();
         let upgrade = Closure::once_into_js(move || {
             if let Ok(db) = target.result().and_then(|r| r.dyn_into::<IdbDatabase>()) {
@@ -496,7 +624,7 @@ mod web {
     /// Open a design remembered from an earlier session (a recent one, after a reload): ask once
     /// for access to the file (call in the click), read it into the engine's files and queue it
     /// to open. A file that is gone is forgotten and dropped from the recent designs.
-    pub fn restore(files: &Rc<Files>, path: &str) {
+    pub fn restore(files: &Rc<Files>, path: &str, on_opened: Option<Box<dyn FnOnce()>>) {
         let Some((id, name)) = parse(path) else { return };
         let (files, path, id, name) = (files.clone(), path.to_string(), id.to_string(), name.to_string());
         spawn_local(async move {
@@ -511,6 +639,9 @@ mod web {
                     files.opened.borrow_mut().push(path);
                     files.wake();
                     touch(&id).await;
+                    if let Some(done) = on_opened {
+                        done();
+                    }
                 }
                 Err(e) => {
                     let gone = e.contains("NotFoundError") || e.contains("could not be found") || e.contains("no longer remembers");
@@ -527,6 +658,32 @@ mod web {
         });
     }
 
+    /// Find the recent designs that are a newer entry's file on the computer (the same file picked
+    /// twice gets two handles) and queue them to drop from the list (#23033). Only entries with the
+    /// same name are compared; a handle the browser no longer has counts as another file.
+    pub fn find_same_files(files: &Rc<Files>, recent: Vec<String>) {
+        let pairs = same_name_pairs(&recent);
+        if pairs.is_empty() {
+            return;
+        }
+        let files = files.clone();
+        spawn_local(async move {
+            let mut same = std::collections::HashSet::new();
+            for (a, b) in pairs {
+                let (Ok(first), Ok(second)) = (handle_for(&a).await, handle_for(&b).await) else { continue };
+                let first: &FileSystemHandle = first.as_ref();
+                if JsFuture::from(first.is_same_entry(second.as_ref())).await.is_ok_and(|v| v.as_bool() == Some(true)) {
+                    same.insert((a, b));
+                }
+            }
+            let repeats = same_file_repeats(&recent, |a, b| same.contains(&(a.to_string(), b.to_string())));
+            if !repeats.is_empty() {
+                files.same_file.borrow_mut().extend(repeats);
+                files.wake();
+            }
+        });
+    }
+
     async fn recall(id: &str) -> Result<Option<JsValue>, String> {
         let db = open_db().await?;
         let req = store(&db, IdbTransactionMode::Readonly)?.get(&id.into()).map_err(err)?;
@@ -537,6 +694,55 @@ mod web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A renamed design is refused a name the browser's storage can't hold or the app keeps for
+    /// its own files, so the rename can't lose it.
+    #[test]
+    fn a_stored_design_is_refused_names_that_are_not_its_own() {
+        let reserved = ["recovery.sc", "recovery.json"];
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["", "a/b.sc", "a\\b.sc", ".", "..", "recovery.sc", "recovery.json", &kept, &kept_meta] {
+            assert!(stored_name_refusal(name, &reserved).is_some(), "`{name}` is refused");
+        }
+        assert!(stored_name_refusal(&"x".repeat(201), &reserved).is_some(), "a name past 200 bytes is refused");
+        for name in ["Bracket v2.sc", "..sc", ".hidden.sc", "recovery copy.sc", "keep-notes.sc"] {
+            assert_eq!(stored_name_refusal(name, &reserved), None, "`{name}` is a design's own name");
+        }
+    }
+
+    /// While A.sc is being renamed to C.sc, nothing else may rename to or from either name, or
+    /// save to either: a second rename to C.sc would store over the first and remove both
+    /// originals, and a save to A.sc would bring it back after the rename removes it.
+    #[test]
+    fn a_rename_being_stored_holds_both_its_names() {
+        let pending = [("A.sc".to_string(), "C.sc".to_string())];
+        assert!(rename_waits(&pending, "B.sc", "C.sc").is_some(), "a second rename to the same name");
+        assert!(rename_waits(&pending, "C.sc", "D.sc").is_some(), "renaming the copy before it is stored");
+        assert!(rename_waits(&pending, "A.sc", "D.sc").is_some(), "renaming the original again");
+        assert!(rename_waits(&pending, "B.sc", "A.sc").is_some(), "taking the original's name");
+        assert_eq!(rename_waits(&pending, "B.sc", "D.sc"), None, "other designs rename freely");
+        assert!(save_waits(&pending, "A.sc").is_some() && save_waits(&pending, "C.sc").is_some());
+        assert_eq!(save_waits(&pending, "B.sc"), None);
+        assert_eq!((rename_waits(&[], "A.sc", "C.sc"), save_waits(&[], "A.sc")), (None, None), "nothing pending");
+    }
+
+    #[test]
+    fn a_file_picked_twice_is_listed_once_under_its_newest_entry() {
+        // #23033: the same file opened twice from the computer has two handles, so two paths.
+        let recent: Vec<String> = ["/disk/b/Flute key.sc", "/opfs/Flute key.sc", "/disk/a/Flute key.sc", "/disk/c/Other.sc", "/disk/d/Flute key.sc"]
+            .map(String::from)
+            .into();
+        assert_eq!(
+            same_name_pairs(&recent),
+            [("b", "a"), ("b", "d"), ("a", "d")].map(|(x, y)| (x.to_string(), y.to_string())),
+            "only disk entries with the same name are compared"
+        );
+        // b and a are one file; d is another file of that name somewhere else.
+        let same = |x: &str, y: &str| (x, y) == ("b", "a");
+        assert_eq!(same_file_repeats(&recent, same), [("/disk/b/Flute key.sc".to_string(), "/disk/a/Flute key.sc".to_string())]);
+        // Nothing is one file when the handles say no.
+        assert!(same_file_repeats(&recent, |_, _| false).is_empty());
+    }
 
     #[test]
     fn a_disk_path_round_trips_its_handle_id_and_name() {
@@ -566,9 +772,7 @@ mod tests {
     /// names, whether or not the browser can write to the disk.
     #[test]
     fn writes_to_opfs_paths_still_go_to_opfs() {
-        for p in
-            ["/opfs/Bracket.solidcraft", "/opfs/Bracket (2).solidcraft", "/opfs/recovery.solidcraft", "/opfs/recovery.json", "/opfs/old.solvecraft"]
-        {
+        for p in ["/opfs/Bracket.solidcraft", "/opfs/Bracket (2).solidcraft", "/opfs/recovery.solidcraft", "/opfs/recovery.json", "/opfs/old.sc"] {
             assert_eq!(route(p), WriteTo::Opfs, "{p}");
         }
         // A design opened from OPFS saves to its own path; only a Save As can pick the disk.
@@ -577,6 +781,22 @@ mod tests {
         assert_eq!(route("/disk/18f-2a/Bracket.solidcraft"), WriteTo::Disk);
         assert_eq!(route("/downloads/part.step"), WriteTo::Download);
         assert_eq!(route("/upload/part.step"), WriteTo::Memory);
+        // The temporary folder (a screenshot without a path, #7192) stays in memory.
+        assert_eq!(route(&format!("{}/solidcraft-shot.png", solidcraft_engine::io::vfs::BROWSER_TEMP)), WriteTo::Memory);
+    }
+
+    #[test]
+    fn design_saves_require_persistent_routes() {
+        for path in ["/x/y.sc", "/upload/part.sc", "/tmp/script.sc", "/disk/", "/disk/id/folder/part.sc", "/opfs/folder/part.sc", "/opfs/"] {
+            assert!(design_save_route(path).is_err(), "{path}");
+        }
+        for (path, target) in [("/opfs/part.sc", WriteTo::Opfs), ("/downloads/part.sc", WriteTo::Download), ("/disk/18f-2a/part.sc", WriteTo::Disk)] {
+            assert_eq!(design_save_route(path), Ok(target));
+        }
+        // The disk writer must still check whether a syntactically valid handle
+        // is actually remembered. Do not reject handles just because they have
+        // not yet been recalled from IndexedDB.
+        assert_eq!(design_save_route("/disk/unknown/part.sc"), Ok(WriteTo::Disk));
     }
 
     #[test]
@@ -615,17 +835,77 @@ mod tests {
     #[test]
     fn only_design_opens_use_the_disk_dialog() {
         assert!(opens_design(&[]));
+        assert!(opens_design(&["sc"]));
         assert!(opens_design(&["solidcraft"]));
-        assert!(opens_design(&["solvecraft"]));
         assert!(!opens_design(&["step", "stp"]));
         assert!(!opens_design(&["json"]));
     }
 
+    /// Insert DXF or SVG, images and other non-design files get a file input that offers their
+    /// types in every browser (#2052); designs keep the disk dialog or the browser's files.
+    #[test]
+    fn opens_of_other_files_use_a_file_input_for_their_types() {
+        assert_eq!(open_route(true, &["dxf"]), OpenRoute::Upload);
+        assert_eq!(open_route(false, &["png", "jpg", "jpeg"]), OpenRoute::Upload);
+        assert_eq!(open_route(true, &[]), OpenRoute::Disk);
+        assert_eq!(open_route(false, &["solidcraft"]), OpenRoute::Panel);
+        assert_eq!(accept_list(&["dxf"]), ".dxf");
+        assert_eq!(accept_list(&["png", ".JPG", "", "jpeg"]), ".png,.jpg,.jpeg");
+        assert_eq!(accept_list(&[]), "");
+        assert!(upload_limit(&["png", "jpg", "jpeg"]).is_some());
+        assert_eq!(upload_limit(&["dxf"]), None);
+    }
+
+    /// #7328: the disk picker offers what the browser build opens, from the registry: IGES and
+    /// point clouds too, designs first, and only extensions the picker accepts.
+    #[test]
+    fn the_disk_picker_offers_what_the_browser_build_opens() {
+        let offered = picker_extensions();
+        let designs: Vec<String> = solidcraft_engine::io::DESIGN_EXTS.iter().map(|e| format!(".{e}")).collect();
+        assert_eq!(offered.get(..designs.len()), Some(designs.as_slice()), "designs first: {offered:?}");
+        for e in [".json", ".step", ".igs", ".iges", ".fcstd", ".3dm", ".ply", ".e57", ".usdz", ".dxf", ".svg"] {
+            assert!(offered.iter().any(|x| x == e), "{e} missing from {offered:?}");
+        }
+        assert!(!offered.iter().any(|x| x.starts_with(".kicad")), "the picker refuses `_`: {offered:?}");
+        for e in &offered {
+            assert!(e.len() <= 16 && !e.ends_with('.'), "{e}");
+            assert!(e.bytes().skip(1).all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.'), "{e}");
+        }
+        let once: std::collections::BTreeSet<_> = offered.iter().collect();
+        assert_eq!(once.len(), offered.len(), "no duplicates in {offered:?}");
+    }
+
+    /// An iPhone or iPad greys out a `.solidcraft` design the `accept` list names, as it knows no
+    /// type for that extension, so its inputs offer every file; other devices keep the list (#6977).
+    #[test]
+    fn file_inputs_on_an_iphone_or_ipad_offer_every_file() {
+        let iphone =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1";
+        let mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15";
+        let chrome_ios = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/138.0.7204.156 Mobile/15E148 Safari/604.1";
+        let chrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
+        assert!(apple_touch(iphone, 5));
+        assert!(apple_touch(chrome_ios, 5), "every browser on iOS has the same picker");
+        assert!(apple_touch(mac, 5), "an iPad presents itself as a Mac");
+        assert!(!apple_touch(mac, 0), "a Mac has no touch screen");
+        assert!(!apple_touch(chrome, 10), "a touch screen elsewhere filters as before");
+        assert!(!apple_touch("", 0), "hostile input is just not an iPhone");
+        let designs = ["solidcraft", "json", "step"];
+        assert_eq!(input_accept(&designs, true), "");
+        assert_eq!(input_accept(&designs, false), ".solidcraft,.json,.step");
+    }
+
     #[test]
     fn the_save_dialog_offers_the_type_of_the_name() {
-        assert_eq!(save_type("Plate.solidcraft").2, ".solidcraft");
+        assert_eq!(save_type("Plate.sc").2, ".sc");
         assert_eq!(save_type("Plate.JSON").2, ".json");
-        assert_eq!(save_type("Plate").2, ".solidcraft");
+        assert_eq!(save_type("Plate").2, ".sc");
+        // A design opened under an older extension keeps it.
+        assert_eq!(save_type("Plate.solidcraft").2, ".solidcraft");
+        // A linked design file keeps its extension and says what it holds.
+        assert_eq!(save_type("Plate.SCPRT"), ("SolidCraft Part", "application/octet-stream", ".scprt".to_string()));
+        assert_eq!(save_type("Frame.scasm"), ("SolidCraft Assembly", "application/octet-stream", ".scasm".to_string()));
+        assert_eq!(save_type("Frame.scdwg"), ("SolidCraft Drawing", "application/octet-stream", ".scdwg".to_string()));
     }
 
     #[test]

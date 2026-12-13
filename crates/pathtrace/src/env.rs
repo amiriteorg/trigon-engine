@@ -13,7 +13,8 @@
 
 use std::f64::consts::PI;
 
-use solidcraft_geom::Vec3;
+use cad_values::Vec3;
+use solidcraft_geom::prelude::*;
 
 use crate::{Error, Result, reserve};
 

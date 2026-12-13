@@ -4,6 +4,7 @@
 //! inclusive (LM includes Jacobian and linear solve time), not additive. On wasm the counters
 //! and trace work but clocks are disabled: `std::time::Instant` is unavailable there.
 
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 use serde::Serialize;
@@ -63,8 +64,12 @@ pub enum StopReason {
     ResidualTolerance,
     NoImprovement,
     IterationLimit,
+    /// A status-only solve gave up: the iteration stalled far from a solution.
+    Stalled,
     /// The shared frame-work budget was exhausted after evaluating the initial residual.
     WorkBudget,
+    /// The work the solve ran for was cancelled ([`crate::cancel`]).
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -178,7 +183,7 @@ pub(crate) fn record_trial(
     }
     let predicted = step.map(|step| {
         let gp: f64 = gradient.iter().zip(step).map(|(g, s)| g * s).sum();
-        let jp2: f64 = (0..j.rows).map(|row| step.iter().enumerate().map(|(c, s)| j.get(row, c) * s).sum::<f64>().powi(2)).sum();
+        let jp2: f64 = (0..j.rows).map(|row| step.iter().enumerate().map(|(c, s)| j.get(row, c) * s).sum::<f64>().det_powi(2)).sum();
         -2.0 * gp - jp2
     });
     let actual = after.map(|after| before - after);
@@ -190,7 +195,7 @@ pub(crate) fn record_trial(
         cost_before: finite(before),
         cost_after: after.and_then(finite),
         gradient_inf: finite(gradient.iter().fold(0.0_f64, |m, g| if g.is_finite() { m.max(g.abs()) } else { f64::INFINITY })),
-        step_norm: step.and_then(|s| finite(s.iter().fold(0.0_f64, |n, x| n.hypot(*x)))),
+        step_norm: step.and_then(|s| finite(s.iter().fold(0.0_f64, |n, x| n.det_hypot(*x)))),
         predicted_reduction: predicted.and_then(finite),
         actual_reduction: actual.and_then(finite),
         rho: predicted.filter(|p| *p > 0.0).zip(actual).and_then(|(p, a)| finite(a / p)),
@@ -310,7 +315,7 @@ pub(crate) fn trial(record: Trial) {
 mod tests {
     use super::*;
     use crate::{Analysis, ConstraintKind, Hold, Sketch, solve_with};
-    use solidcraft_geom::Vec2;
+    use cad_values::Vec2;
 
     fn distance(x: f64) -> Sketch {
         let mut sk = Sketch::new();
@@ -321,29 +326,45 @@ mod tests {
 
     #[test]
     fn measurements_preserve_geometry_and_explain_a_stalled_solve() {
-        for x in [0.0, 1e-5] {
+        for (x, stalled) in [(0.0, true), (0.0, false), (1e-5, false)] {
             let mut plain = distance(x);
+            if stalled {
+                // A linear diameter of a point on its line: the magnitude residual
+                // `2 |d| - 10` has a zero slope there and no opening direction is given for
+                // it (unlike a distance, which opens along its points or the line's normal).
+                plain = Sketch::new();
+                let l = plain.add_line(Vec2::new(-5.0, 0.0), Vec2::new(5.0, 0.0), None, None, None).unwrap();
+                plain.curves[l].fixed = true;
+                let p = plain.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+                plain.add_constraint(ConstraintKind::LinearDiameter { p, l, value: 10.0 }, None).unwrap();
+            }
             let mut measured = plain.clone();
             let run = |sk: &mut Sketch| solve_with(sk, &Hold::default(), None, Analysis::StatusOnly, None);
             let a = run(&mut plain);
             let (b, profile) = crate::construct::switch::without_differential(|| capture(|| run(&mut measured)));
-            assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(b).unwrap());
+            assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(&b).unwrap());
             assert_eq!(plain, measured);
             assert_eq!(profile.counters.solve_calls, 1);
-            assert_eq!(profile.counters.lm_runs, 1);
+            // A solve that succeeds is polished: LM stops below its tolerance of 1e-9, above
+            // the rounding of these coordinates (10 x 64 units in the last place, 1.4e-13), so
+            // the polish is a second run. A stalled solve is not accepted and not polished.
+            assert_eq!(profile.counters.lm_runs, if stalled { 1 } else { 2 });
             assert_eq!(
                 profile.counters.linear_solves,
                 profile.counters.accepted_trials + profile.counters.rejected_trials + profile.counters.linear_failures
             );
             assert!(profile.counters.residual_block_evaluations > profile.counters.residual_system_evaluations);
             let first = profile.trials.first().unwrap();
-            if x == 0.0 {
+            if stalled {
                 assert_eq!(profile.runs[0].stop_reason, Some(StopReason::NoImprovement));
                 assert_eq!(first.gradient_inf, Some(0.0));
                 assert_eq!(first.step_norm, Some(0.0));
                 assert_eq!(profile.counters.accepted_trials, 0);
             } else {
+                assert!(b.ok());
                 assert_eq!(profile.runs[0].stop_reason, Some(StopReason::ResidualTolerance));
+                assert!(first.gradient_inf.unwrap() > 0.0);
+                assert!(first.step_norm.unwrap() > 0.0);
                 assert!(profile.counters.accepted_trials > 0);
                 assert!((first.rho.unwrap() - 1.0).abs() < 1e-6, "the positive radial step is a linear residual");
             }

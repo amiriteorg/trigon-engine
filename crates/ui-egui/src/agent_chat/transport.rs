@@ -33,6 +33,8 @@ pub trait Transport {
     fn pid(&self) -> Option<u32> {
         None
     }
+    /// Stop sending, so the agent can begin to end by itself (a process's stdin is closed).
+    fn close_input(&mut self) {}
     /// End it (and, for a process, everything it started). `wait`: block until done (quitting).
     fn shutdown(&mut self, wait: bool);
 }

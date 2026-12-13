@@ -1,4 +1,5 @@
 //! Move/Copy changes the text source, never independent generated outlines.
+use crate::dialogs::tool_body::ToolBody;
 use crate::{SolveApp, dialogs::Kind, selection::SelInput};
 use serde_json::{Value, json};
 use solidcraft_engine::{Sel, doc::expr::Kind as ValueKind, sketch::LinkKind};
@@ -28,12 +29,21 @@ pub(crate) fn valid(app: &SolveApp, k: &TextMove) -> bool {
         && app.session.doc.sketch(k.sketch).ok().and_then(|sk| sk.link(&k.link)).is_some_and(|l| l.kind == LinkKind::Text)
 }
 
-pub(crate) fn rows(ui: &mut egui::Ui, k: &mut TextMove) -> bool {
+pub(crate) fn rows(host: &mut impl ToolBody, k: &mut TextMove) -> bool {
     let [x, y, angle] = &mut k.values;
-    let mut enter = crate::ui_kit::value_pair(ui, "Position", [x, y], ["X", "Y"], Some(["Distance X", "Distance Y"]));
-    enter |= crate::ui_kit::row(ui, "Angle", |ui| crate::ui_kit::field(ui, angle));
-    crate::ui_kit::options(ui, "text_move_options", &mut [("Create Copy", &mut k.copy)]);
-    enter
+    use crate::dialogs::tool_body::render;
+    use crate::tool_form::{Control, Field};
+    render(
+        host,
+        [
+            Field::control(
+                "position",
+                Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: Some(["Distance X", "Distance Y"]) },
+            ),
+            Field::expr("angle", "Angle", angle, ""),
+            Field::section("text_move_options", "Options", true, vec![Field::toggle("copy", "Create Copy", &mut k.copy)]),
+        ],
+    )
 }
 
 pub(crate) fn commands(app: &SolveApp, k: &TextMove) -> Result<Vec<(String, Value)>, String> {
@@ -44,7 +54,7 @@ pub(crate) fn commands(app: &SolveApp, k: &TextMove) -> Result<Vec<(String, Valu
     let mut values = [0.0; 3];
     for (i, (input, value)) in k.values.iter().zip(&mut values).enumerate() {
         let kind = if i == 2 { ValueKind::Angle } else { ValueKind::Length };
-        *value = doc.eval(&doc.with_design_unit(input.trim(), kind), kind).map_err(|e| e.to_string())?;
+        *value = crate::length_input::eval(doc, input.trim(), kind).map_err(|e| e.to_string())?;
         if !value.is_finite() {
             return Err("Move values must be finite".into());
         }
@@ -72,7 +82,7 @@ pub(crate) fn highlighted(app: &SolveApp) -> Vec<Sel> {
     let Some(sk) = app.session.active_sketch.and_then(|sid| app.session.doc.sketch(sid).ok()) else {
         return vec![];
     };
-    sk.curves.iter().filter(|c| c.link.as_deref() == Some(link)).map(|c| Sel::SketchCurve { id: c.id.clone() }).collect()
+    sk.curves.iter().filter(|c| c.link.as_deref() == Some(link)).map(|c| Sel::SketchCurve { id: c.id.clone(), sketch: None }).collect()
 }
 
 /// Esc restores the document and both history stacks to the start of this gesture.
@@ -96,6 +106,7 @@ pub(crate) fn end_drag(app: &mut SolveApp) {
 mod tests {
     use super::*;
     use crate::scenario::Harness;
+    use solidcraft_engine::geom::prelude::*;
     use solidcraft_engine::sketch::LinkSource;
 
     fn setup() -> (Harness, String) {
@@ -126,14 +137,14 @@ mod tests {
         assert!(h.app.dialog.is_none());
         let sk = h.app.session.doc.sketch(1).unwrap();
         let LinkSource::Text { at, angle, text, .. } = &sk.link(&link).unwrap().source else { panic!() };
-        assert!(at.dist(solidcraft_engine::geom::Vec2::new(28.4, 2.0)) < 1e-8);
+        assert!(at.dist(cad_values::Vec2::new(28.4, 2.0)) < 1e-8);
         assert!((*angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
         assert_eq!(text, "II");
         assert_eq!(h.app.session.undo.len(), undo + 1);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), before);
         let curve = h.app.session.doc.sketch(1).unwrap().curves[0].id.clone();
-        h.app.session.selection = vec![Sel::SketchCurve { id: curve }];
+        h.app.session.selection = vec![Sel::SketchCurve { id: curve, sketch: None }];
         h.app.start("sketch.move");
         h.frames(3);
         replace(&mut h, "dialog:Distance X", "17");
@@ -167,7 +178,7 @@ mod tests {
         let curve = h.app.session.doc.sketch(1).unwrap().curves[0].id.clone();
         h.app.session.execute("sketch.drag", &json!({"entity":curve,"from":[0,0],"to":[2,3],"live":true})).unwrap();
         h.app.viewport.text_drag = Some((checkpoint, link));
-        h.app.viewport.point_drag = Some((curve, 0, None));
+        h.app.viewport.point_drag = Some((curve, 0, None, cad_values::Vec2::ZERO, false));
         crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
         assert!(h.app.viewport.text_drag.is_none());
         assert!(h.app.viewport.point_drag.is_none());

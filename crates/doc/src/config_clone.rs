@@ -1,7 +1,7 @@
 //! Configuration graph remapping for independent component copies.
 use super::{Column, ConfigTable};
 use crate::{DocError, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
 pub struct ConfigCloneMaps {
@@ -37,7 +37,7 @@ impl ConfigTable {
     pub fn clone_targets(&mut self, maps: &ConfigCloneMaps) -> Result<()> {
         if maps.features.values().chain(maps.components.values()).any(|id| *id == 0)
             || maps.parameters.values().any(|name| crate::Document::param_name_problem(name).is_some())
-            || maps.bodies.values().any(|name| name.is_empty() || name.len() > 128)
+            || maps.bodies.values().any(|name| name.is_empty() || name.chars().count() > 128)
         {
             return Err(DocError::Invalid("invalid configuration clone identity mapping".into()));
         }
@@ -62,18 +62,16 @@ impl ConfigTable {
             let mapped = match column {
                 Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
                 Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
+                Column::SuppressJoint(_) => None,
                 Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
                 Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
                 Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
+                Column::SuppressFolder(_) => None,
                 Column::FaceAppearance(target) => {
                     maps.bodies.get(&target.body).zip(maps.features.get(&target.origin_feature)).map(|(body, origin)| {
                         let mut target = target.clone();
                         target.body = body.clone();
-                        target.name = target
-                            .name
-                            .strip_prefix(&format!("F{}:", target.origin_feature))
-                            .map(|role| format!("F{origin}:{role}"))
-                            .unwrap_or_else(|| target.name.clone());
+                        target.name = crate::persistent_name::map_features(&target.name, &maps.features).unwrap_or_else(|| target.name.clone());
                         target.origin_feature = *origin;
                         if let Some(certificate) = &mut target.certificate {
                             certificate.remap_features(&maps.features);
@@ -102,10 +100,13 @@ impl ConfigTable {
                     if value.len() > 4096 {
                         return Err(DocError::Invalid("configuration copied value exceeds length limit".into()));
                     }
-                    destination.cells.push(value);
+                    std::sync::Arc::make_mut(destination).cells.push(value);
                 }
             }
         }
+        // The ids taken so far, looked up rather than scanned: copies of rules whose ids share
+        // their first 40 characters try one id after another.
+        let mut taken: BTreeSet<String> = next.rules.iter().map(|rule| rule.id.clone()).collect();
         for rule in &self.rules {
             if let Some(mut copied) = rule.clone_for_targets(maps) {
                 if next.rules.len() >= super::MAX_RULES {
@@ -114,8 +115,9 @@ impl ConfigTable {
                 let stem: String = rule.id.chars().take(40).collect();
                 copied.id = (1..=super::MAX_RULES + 1)
                     .map(|i| format!("{stem}_copy{i}"))
-                    .find(|id| !next.rules.iter().any(|rule| rule.id == *id))
+                    .find(|id| !taken.contains(id))
                     .ok_or_else(|| DocError::Invalid("no configuration rule ID available".into()))?;
+                taken.insert(copied.id.clone());
                 copied.name = format!("{} (copy)", rule.name.chars().take(120).collect::<String>());
                 next.rules.push(copied);
             }
@@ -142,23 +144,26 @@ mod tests {
                     body: "Old".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcraft_geom::Vec3::new(1., 1., 2.),
+                    point: cad_values::Vec3::new(1., 1., 2.),
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow {
+            rows: vec![std::sync::Arc::new(ConfigRow {
+                id: 1,
                 name: "Default".into(),
                 cells: vec!["d1 * 2 + d2".into(), "4 mm".into(), "d1".into(), String::new(), String::new()],
-            }],
+            })],
             active: Some("Default".into()),
             rules: vec![ConfigRule {
                 id: "Rule1".into(),
                 name: "Rule1".into(),
                 enabled: true,
                 length_unit: Some("mm".into()),
+                enforce_on_edit: false,
                 condition: RuleCondition::Suppression { feature: 3, value: false },
                 effect: RuleEffect::DriveParameter { parameter: "d1".into(), expression: "d2 * 2 + d1".into() },
             }],
+            ..Default::default()
         };
         let original = table.clone();
         let maps = ConfigCloneMaps {
@@ -199,11 +204,11 @@ mod tests {
                     body: "Foreign".into(),
                     origin_feature: 3,
                     name: "F3:+z".into(),
-                    point: solidcraft_geom::Vec3::ZERO,
+                    point: cad_values::Vec3::ZERO,
                     certificate: None,
                 }),
             ],
-            rows: vec![ConfigRow { name: "Default".into(), cells: vec!["2 mm".into(), String::new()] }],
+            rows: vec![std::sync::Arc::new(ConfigRow { id: 2, name: "Default".into(), cells: vec!["2 mm".into(), String::new()] })],
             ..Default::default()
         };
         let original = table.clone();

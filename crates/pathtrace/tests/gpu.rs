@@ -5,16 +5,19 @@
 use std::f64::consts::PI;
 use std::sync::{Arc, OnceLock};
 
-use solidcraft_geom::{Aabb3, Mesh, Vec3};
+use cad_values::Vec3;
+use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Aabb3, Mesh};
 use solidcraft_pathtrace::bsdf::Bsdf;
 use solidcraft_pathtrace::env::Environment;
 use solidcraft_pathtrace::executor::PathTraceExecutor;
 use solidcraft_pathtrace::gpu::{Gpu, Settings, Tracer};
 use solidcraft_pathtrace::scene::{FlatScene, Material, Triangle};
 use solidcraft_pathtrace::{bvh, scene};
-use solidcraft_render::job::{CpuHost, ErrorCode, ImageRequest, JobId, Phase};
-use solidcraft_render::surface::OpaqueSurface;
-use solidcraft_render::{Camera, ProductMesh, ProductScene, RenderMode, StandardView};
+use solidcraft_render::job::{CpuHost, ImageRequest, JobHandle, JobId, JobOptions, Phase};
+use solidcraft_viewport::surface::OpaqueSurface;
+use solidcraft_render::{ProductMesh, ProductScene};
+use solidcraft_viewport::{Camera, StandardView};
 
 fn gpu() -> Option<Arc<Gpu>> {
     static GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
@@ -208,6 +211,7 @@ fn product() -> ProductScene {
             color: [200, 150, 60],
             opacity: 1.0,
             surface: Some(gold),
+            transmission: None,
             faces: Vec::new(),
         },
         ProductMesh {
@@ -216,6 +220,7 @@ fn product() -> ProductScene {
             color: [180, 185, 190],
             opacity: 1.0,
             surface: None,
+            transmission: None,
             faces: Vec::new(),
         },
     ];
@@ -223,43 +228,71 @@ fn product() -> ProductScene {
     ProductScene { meshes, bounds }
 }
 
-fn request(mode: RenderMode, samples: Option<u32>) -> ImageRequest {
+fn request() -> ImageRequest {
     let mut camera = Camera { fov: 0.6, ..Default::default() };
     camera.set_view(StandardView::Iso);
-    camera.fit(&product().bounds);
-    ImageRequest { camera, width: 96, height: 64, mode, samples, ..Default::default() }
+    camera.fit(&solidcraft_render::view_bounds(&product().bounds));
+    ImageRequest {
+        studio_weights: None,
+        environment: None,
+        textures: None,
+        integrator: Default::default(),
+        raytrace: None,
+        camera,
+        width: 96,
+        height: 64,
+        background: [0, 0, 0],
+        transparent_background: false,
+    }
 }
 
-/// The executor runs through the same host and job protocol as the CPU executor: Final routes
-/// to `gpu-pathtrace`, Preview still to `cpu-product`, and a sample count on a preview request
-/// is refused rather than silently ignored.
+fn options(samples: u32) -> JobOptions {
+    JobOptions { samples, ..Default::default() }
+}
+
+/// Wait for `job` to end, at most a minute.
+fn finish(job: &JobHandle) -> Phase {
+    let started = std::time::Instant::now();
+    loop {
+        // A wait that runs out says so as an error; the status is read either way.
+        let _ = job.wait_timeout(std::time::Duration::from_millis(50));
+        let status = job.status().unwrap();
+        if status.progress.phase.terminal() || started.elapsed() > std::time::Duration::from_secs(60) {
+            return status.progress.phase;
+        }
+    }
+}
+
+/// The executor runs through the render job host and its job protocol: a host of its own
+/// (`ImageHost::with_executor`, as `Session::register_render_job_host` takes it) renders a PNG
+/// with `gpu-pathtrace`, and publishes the image so far at its scheduled passes while it clears.
 #[test]
 fn executor_renders_a_png_through_the_job_host() {
     let Some(gpu) = gpu() else { return };
-    let host = CpuHost::cooperative_with(vec![Arc::new(PathTraceExecutor::new(gpu))]).unwrap();
-    let ids: Vec<String> = host.descriptors().unwrap().iter().map(|d| d.id.as_str().to_string()).collect();
-    assert_eq!(ids, ["cpu-product", "gpu-pathtrace"]);
-    let job = host.submit(JobId { session: 1, serial: 1, generation: 1 }, 1, product(), request(RenderMode::Final, Some(16))).unwrap();
+    let host = CpuHost::with_executor(Arc::new(PathTraceExecutor::new(gpu))).unwrap();
+    assert_eq!(host.descriptor().unwrap().id.as_str(), "gpu-pathtrace");
+    let job = host.submit_with_options(JobId { session: 1, serial: 1, generation: 1 }, 1, product(), request(), options(16)).unwrap();
     assert_eq!(job.status().unwrap().resolved.executor.as_str(), "gpu-pathtrace");
-    let mut last = 0;
-    let mut glimpsed_while_running = false;
-    for _ in 0..10_000 {
-        if !host.pump(4096).unwrap() {
+    let mut seen = Vec::new();
+    let started = std::time::Instant::now();
+    loop {
+        let _ = job.wait_timeout(std::time::Duration::from_millis(5));
+        let status = job.status().unwrap();
+        if let Some(preview) = job.preview().unwrap() {
+            assert_eq!((preview.info.frame.width, preview.info.frame.height), (96, 64), "a whole image so far");
+            if !seen.contains(&preview.info.samples_per_pixel) {
+                seen.push(preview.info.samples_per_pixel);
+            }
+        }
+        if status.progress.phase.terminal() || started.elapsed() > std::time::Duration::from_secs(60) {
             break;
         }
-        let p = job.status().unwrap().progress;
-        assert!(p.done >= last || p.phase != Phase::Running, "progress does not go back");
-        last = p.done;
-        if p.phase == Phase::Running
-            && let Some(g) = job.glimpse().unwrap()
-        {
-            assert_eq!((g.width, g.height, g.rgba.len()), (96, 64, 96 * 64 * 4), "a whole image so far");
-            glimpsed_while_running = true;
-        }
     }
-    assert!(glimpsed_while_running, "the image so far is there to watch while it renders");
     let status = job.status().unwrap();
     assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
+    // The image so far is published at a quarter and half of the samples (the host may have
+    // been asked too late to see the first: never a pass off the schedule).
+    assert!(seen.iter().all(|spp| [4, 8].contains(spp)), "{seen:?}");
     let frame = job.frame().unwrap().unwrap();
     assert_eq!(frame.info.executor.as_str(), "gpu-pathtrace");
     let img = image::load_from_memory(frame.png()).unwrap().to_rgba8();
@@ -267,43 +300,26 @@ fn executor_renders_a_png_through_the_job_host() {
     // The gold ball is lit: its centre is neither background nor black.
     let c = img.get_pixel(48, 26).0;
     assert!(c[0] > 40 && c[0] > c[2], "{c:?}");
-    // The last glimpse is the finished image.
-    let last = job.glimpse().unwrap().unwrap();
-    assert_eq!(last.rgba, img.into_raw(), "the last glimpse is the frame");
-
-    let preview = host.submit(JobId { session: 1, serial: 2, generation: 2 }, 1, product(), request(RenderMode::Preview, None)).unwrap();
-    assert_eq!(preview.status().unwrap().resolved.executor.as_str(), "cpu-product");
-    preview.cancel().unwrap();
-    let err = host.submit(JobId { session: 1, serial: 3, generation: 3 }, 1, product(), request(RenderMode::Preview, Some(4))).err().unwrap();
-    assert_eq!(err.code, ErrorCode::HostUnavailable, "{err}");
-    assert!(err.message.contains("Progressive"), "{err}");
 }
 
 #[test]
 fn limits_and_cancellation_are_errors_not_crashes() {
     let Some(gpu) = gpu() else { return };
-    let host = CpuHost::cooperative_with(vec![Arc::new(PathTraceExecutor::new(gpu.clone()))]).unwrap();
-    let mut big = request(RenderMode::Final, None);
+    let host = CpuHost::with_executor(Arc::new(PathTraceExecutor::new(gpu.clone()))).unwrap();
+    let mut big = request();
     big.width = 4096;
     big.height = 4096;
-    assert!(host.admit(&product(), &big).is_err(), "over the pixel limit");
-    let mut bad = request(RenderMode::Final, Some(70_000));
-    assert!(host.admit(&product(), &bad).is_err());
-    bad.samples = Some(4);
-    bad.exposure_ev = f64::NAN;
-    assert!(host.admit(&product(), &bad).is_err());
+    assert!(host.admit(&product(), &big, options(16)).is_err(), "over the pixel limit");
+    assert!(host.admit(&product(), &request(), options(70_000)).is_err());
+    assert!(host.admit(&product(), &request(), JobOptions { exposure_ev: f64::NAN, ..options(4) }).is_err());
     // Cancel mid-render: the job ends cancelled, publishes nothing, and the host keeps working.
-    let job = host.submit(JobId { session: 2, serial: 1, generation: 1 }, 1, product(), request(RenderMode::Final, Some(4000))).unwrap();
-    host.pump(1).unwrap();
-    host.pump(1).unwrap();
+    let job = host.submit_with_options(JobId { session: 2, serial: 1, generation: 1 }, 1, product(), request(), options(4000)).unwrap();
     job.cancel().unwrap();
-    while host.pump(1).unwrap() {}
-    assert_eq!(job.status().unwrap().progress.phase, Phase::Cancelled);
+    assert_eq!(finish(&job), Phase::Cancelled);
     assert!(job.frame().unwrap().is_none());
-    assert_eq!(host.admitted_bytes(), 0);
     // An executor without a device is listed as unavailable and never selected.
-    let none = CpuHost::cooperative_with(vec![Arc::new(PathTraceExecutor::unavailable("no adapter in this test"))]).unwrap();
-    assert!(none.submit(JobId { session: 3, serial: 1, generation: 1 }, 1, product(), request(RenderMode::Final, None)).is_err());
+    let none = CpuHost::with_executor(Arc::new(PathTraceExecutor::unavailable("no adapter in this test"))).unwrap();
+    assert!(none.submit_with_options(JobId { session: 3, serial: 1, generation: 1 }, 1, product(), request(), options(4)).is_err());
     let _ = scene::MAX_TRIANGLES;
 }
 
