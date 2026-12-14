@@ -162,8 +162,11 @@ required-features = ["raytrace-cpu"]
 name = "wood_texture_workflow"
 required-features = ["raytrace-cpu"]
 
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# Component-model sandbox; no WASI, cache deserialization, network or process imports.
+[target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(target_os = "ios")))'.dependencies]
+# Component-model sandbox; no WASI, cache deserialization, network or process imports. Not on
+# iOS and iPadOS: they forbid the code generation it runs plugins with, and it would add some
+# 200 MB of compiler to an app that can't use it (Trigon's iPad app; plugins report
+# themselves unavailable there, as on other architectures).
 craft-plugin-wasm = { workspace = true, optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
