@@ -511,6 +511,58 @@ fn revolved(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec
     Ok(out)
 }
 
+/// A sweep and a subsequent change of seam must agree on the rotation, even
+/// when the latter recovers the angle by projection a few ulps away. Around
+/// a third turn, use angle addition with the low parts of 2π/3 and √3/2.
+/// The omitted quadratic term is below 1e-29 for this interval.
+pub(crate) fn sweep_sin_cos(angle: f64) -> (f64, f64) {
+    let offset = angle.abs() - std::f64::consts::TAU / 3.0;
+    if offset.abs() > 16.0 * f64::EPSILON {
+        return angle.sin_cos();
+    }
+    let delta = offset - 2.296_728_565_598_444e-16;
+    let half_root_three = 0.866_025_403_784_438_6;
+    let sin = half_root_three + (5.017_542_110_903_451e-17 - 0.5 * delta);
+    (sin.copysign(angle), -0.5 - half_root_three * delta)
+}
+
+pub(crate) fn sweep_rotation(axis: mt::Vector3, (s, c): (f64, f64)) -> mt::Matrix4 {
+    use mt::{InnerSpace, Vector3, Vector4};
+    let rotate = |v: Vector3| (v * c + axis * ((1.0 - c) * axis.dot(v)) + axis.cross(v) * s).extend(0.0);
+    mt::Matrix4::from_cols(rotate(Vector3::unit_x()), rotate(Vector3::unit_y()), rotate(Vector3::unit_z()), Vector4::unit_w())
+}
+
+/// A full turn in three patches. Evaluate the rotation and its rational arc from
+/// the same rounded sin/cos pairs. A one-ulp difference at a seam can move a
+/// tangent cut across the surface and change the topology of later operations.
+fn full_turn(wire: &mt::Wire, origin: mt::Point3, axis: mt::Vector3) -> mt::Shell {
+    use mt::{ClosedSweep, EuclideanSpace, InnerSpace, Matrix4, Transform, Transformed, Vector4};
+    // Correctly rounded at the binary64 arguments TAU / 3 and TAU / 6.
+    let (s, c) = sweep_sin_cos(std::f64::consts::TAU / 3.0);
+    let (sh, ch) = (0.866_025_403_784_438_6, 0.500_000_000_000_000_1);
+    let rot = sweep_rotation(axis, (s, c));
+    let step = Matrix4::from_translation(origin.to_vec()) * rot * Matrix4::from_translation(-origin.to_vec());
+    let mut arc = mt::NurbsCurve::new(mt::BSplineCurve::new(
+        mt::KnotVec::bezier_knot(2),
+        vec![Vector4::new(1.0, 0.0, 0.0, 1.0), Vector4::new(ch, sh, 0.0, ch), Vector4::new(c, s, 0.0, 1.0)],
+    ));
+    for t in [0.25, 0.5, 0.75] {
+        arc.add_knot(t);
+    }
+    wire.closed_sweep(
+        &|p| step.transform_point(*p),
+        &|curve| curve.transformed(step),
+        &|surface: &mt::Surface| surface.transformed(step),
+        &|p, _| {
+            let center = origin + axis * axis.dot(*p - origin);
+            let r = *p - center;
+            arc.transformed(Matrix4::from_cols(r.extend(0.0), axis.cross(r).extend(0.0), axis.extend(0.0), center.to_homogeneous())).into()
+        },
+        &|curve, _| mt::Surface::RevolutedCurve(mt::Processor::new(mt::RevolutedCurve::by_revolution(curve.clone(), origin, axis))),
+        3,
+    )
+}
+
 /// A revolved solid with its planar faces whole (#726): the sweep turns each profile edge into
 /// two or three patches, the planar ones on revolved surfaces, which stayed apart until a later
 /// feature healed the body, so a pick on one took part of the face. Healed as booleans heal
@@ -1713,7 +1765,7 @@ fn revolve_touching_axis(plane: &Plane, numbered: &NumberedLoop, axis_origin: Ve
             }
             builder::cone(&w, v3(axis), mt::Rad(std::f64::consts::TAU))
         } else {
-            builder::rsweep(&w, p3(plane.to_world(axis_origin)), v3(axis), mt::Rad(std::f64::consts::TAU))
+            full_turn(&w, p3(plane.to_world(axis_origin)), v3(axis))
         };
         let sides = shell.len();
         // History. truck sweeps each wire edge round into a column of faces (triangles at an

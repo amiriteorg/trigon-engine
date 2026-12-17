@@ -465,7 +465,7 @@ fn rephase_revolved(solid: Solid) -> Solid {
                 let new_proc = proc_.map_ref(|rc| {
                     let (o, a) = (rc.origin(), rc.axis());
                     let rot = mt::Matrix4::from_translation(mt::EuclideanSpace::to_vec(o))
-                        * mt::Matrix4::from_axis_angle(a, mt::Rad(phi))
+                        * crate::build::sweep_rotation(a, crate::build::sweep_sin_cos(phi))
                         * mt::Matrix4::from_translation(-mt::EuclideanSpace::to_vec(o));
                     mt::RevolutedCurve::by_revolution(mt::Transformed::transformed(rc.entity_curve(), rot), o, a)
                 });
