@@ -48,11 +48,17 @@ fn min_edge_radius(m: &Mesh) -> Option<f64> {
         for w in e.windows(3) {
             let (Some(&a), Some(&b), Some(&c)) = (w.first(), w.get(1), w.get(2)) else { continue };
             let (ab, bc, ca) = (b - a, c - b, a - c);
-            let cross = ab.cross(bc).len();
-            if !(cross > 1e-12 * ab.len() * bc.len()) {
+            // Splitting an edge can repeat an endpoint up to roundoff. Such a short
+            // chord has no reliable direction, so the circumradius is meaningless.
+            let (u, v, w) = (ab.len(), bc.len(), ca.len());
+            if u.min(v).min(w) <= 1e-12 * u.max(v).max(w) {
                 continue;
             }
-            let r = ab.len() * bc.len() * ca.len() / (2.0 * cross);
+            let cross = ab.cross(bc).len();
+            if !(cross > 1e-12 * u * v) {
+                continue;
+            }
+            let r = u * v * w / (2.0 * cross);
             if r.is_finite() && r > 0.0 && best.is_none_or(|x| r < x) {
                 best = Some(r);
             }
@@ -196,6 +202,18 @@ fn mass(b: &Body, topology: bool) -> Result<(MassMeasure, Option<Mesh>)> {
 mod tests {
     use super::*;
     use crate::{BoolOp, boolean, cylinder, torus};
+
+    #[test]
+    fn near_duplicate_edge_samples_do_not_set_the_measurement_radius() {
+        // A split at a chamfer can leave two samples of the same endpoint a few ulps apart.
+        let mut mesh = Mesh::default();
+        mesh.edges.push(vec![Vec3::new(26.0, -30.0, 9.0), Vec3::new(26.0, -30.0, 9.0 + 1e-14), Vec3::new(26.0, -29.5, 9.25)]);
+        assert_eq!(min_edge_radius(&mesh), None);
+        // A small but well-resolved arc still controls the tolerance.
+        let r = 1e-6;
+        mesh.edges.push(vec![Vec3::X * r, Vec3::Y * r, -Vec3::X * r]);
+        assert!((min_edge_radius(&mesh).unwrap() - r).abs() < r * 1e-12);
+    }
 
     /// The mass properties alone are [`measure`]'s, to the bit, with the tessellations made at
     /// once; and on a curved intersection they are the textbook ones.
