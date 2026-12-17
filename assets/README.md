@@ -10,7 +10,7 @@ assets/
     app/
       shared/source/                 # original Rust mark and executable ICO encoder
       macos/source/SolidCraft.icon/   # approved Composer project and linked SVGs
-      macos/exports/                 # paired Assets.car and icon.icns
+      macos/exports/                 # fallback icon.icns
       windows/exports/               # executable DIB ICO and installer PNG ICO
       linux/exports/hicolor/         # Linux/FreeBSD package images, 16–512 px
     ui/design/svg/                   # authoritative original UI icon masters
@@ -52,17 +52,12 @@ Regenerate all exports of the shared Windows/Linux/FreeBSD mark together:
 cargo xtask app-icons
 ```
 
-For macOS, use Xcode with Icon Composer support:
+For macOS, packaging runs the following command. Xcode 26 and later compile the
+Icon Composer source locally. Older Xcode runners need network access to fetch
+the original catalog at a fixed revision and verify its SHA-256 digest.
 
 ```sh
-mkdir -p target/resources/macos-icon
-xcrun actool assets/icons/app/macos/source/SolidCraft.icon \
-  --compile target/resources/macos-icon --platform macosx \
-  --minimum-deployment-target 11.0 --app-icon SolidCraft \
-  --output-partial-info-plist target/resources/macos-icon/icon-info.plist \
-  --output-format human-readable-text
-cp target/resources/macos-icon/Assets.car assets/icons/app/macos/exports/Assets.car
-cp target/resources/macos-icon/SolidCraft.icns assets/icons/app/macos/exports/icon.icns
+bash packaging/macos/compile-icon.sh target/resources/macos-icon
 ```
 
 Review and commit source changes and required exports together. Temporary renders,
@@ -74,7 +69,7 @@ The CLI still supports arbitrary PNG/ICO exports with `solidcraft-cli icon`.
 
 | Platform | Resources and output paths |
 | --- | --- |
-| macOS | Composer master and paired exports; bundle installs `Assets.car` and `SolidCraft.icns` |
+| macOS | Composer master and fallback icon; bundle installs `Assets.car` and `SolidCraft.icns` |
 | Windows executable | `solidcraft-executable.ico`: original DIB/mask representations at 16/24/32/48/64/128/256 px |
 | Windows installer | `solidcraft.ico`: PNG representations at 16/20/24/32/40/48/64/128/256 px; `SOLIDCRAFT_ICONS` override retained |
 | Linux, Nix, deb/rpm, tar, Flatpak, Snap | Copy canonical hicolor images; icon name stays `ai.storyteller.solidcraft` |
