@@ -27,8 +27,8 @@ macro_rules! planned {
     };
 }
 
-mod analysis;
 pub mod also_export;
+mod analysis;
 pub(crate) mod annotation;
 pub(crate) mod annotation_check;
 pub(crate) mod annotation_mode;

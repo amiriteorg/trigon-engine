@@ -1884,7 +1884,11 @@ pub fn dialog(app: &mut SolveApp, ctx: &egui::Context) {
             // Editing with the key (or token) field left empty tests with the stored one, which is
             // only ever read after the endpoint's key policy has been checked.
             let typed = if remote { &s.token } else { &s.key };
-            let allowed = if remote { agents::parse_ws_url(&e.base_url).is_ok_and(|w| w.token_safe()) } else { agents::key_allowed_for(&e.base_url, e.allow_insecure_http) };
+            let allowed = if remote {
+                agents::parse_ws_url(&e.base_url).is_ok_and(|w| w.token_safe())
+            } else {
+                agents::key_allowed_for(&e.base_url, e.allow_insecure_http)
+            };
             let key = Some(typed.trim().to_string()).filter(|k| !k.is_empty()).or_else(|| {
                 let id = s.editing.as_deref().filter(|_| s.saved_key && allowed)?;
                 app.services.secrets.as_ref().and_then(|store| store.get(id).ok().flatten())

@@ -15,8 +15,8 @@ use solidcraft_pathtrace::gpu::{Gpu, Settings, Tracer};
 use solidcraft_pathtrace::scene::{FlatScene, Material, Triangle};
 use solidcraft_pathtrace::{bvh, scene};
 use solidcraft_render::job::{CpuHost, ImageRequest, JobHandle, JobId, JobOptions, Phase};
-use solidcraft_viewport::surface::OpaqueSurface;
 use solidcraft_render::{ProductMesh, ProductScene};
+use solidcraft_viewport::surface::OpaqueSurface;
 use solidcraft_viewport::{Camera, StandardView};
 
 fn gpu() -> Option<Arc<Gpu>> {

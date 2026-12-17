@@ -730,7 +730,9 @@ pub const ELEMENTS: &[Element] = &[
                 |ui| {
                     text(ui, "Controls", Text::Inline);
                 },
-                |ui, ()| layout_preview(ui, LayoutPreview { compact: true, labels: false, history_in_browser: false, mark: true }, "Where the panels go"),
+                |ui, ()| {
+                    layout_preview(ui, LayoutPreview { compact: true, labels: false, history_in_browser: false, mark: true }, "Where the panels go")
+                },
             )
         });
     }),

@@ -91,8 +91,8 @@ impl WsTransport {
             }
             None => None,
         };
-        let mut request = tungstenite::client::IntoClientRequest::into_client_request(endpoint.url.as_str())
-            .map_err(|_| tr!("ui.ai_bad_ws_url").to_string())?;
+        let mut request =
+            tungstenite::client::IntoClientRequest::into_client_request(endpoint.url.as_str()).map_err(|_| tr!("ui.ai_bad_ws_url").to_string())?;
         if let Some(value) = auth {
             request.headers_mut().insert(tungstenite::http::header::AUTHORIZATION, value);
         }
