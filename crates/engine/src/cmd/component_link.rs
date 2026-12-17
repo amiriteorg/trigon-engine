@@ -292,7 +292,7 @@ fn is_link_mesh_file(doc: &Document, file: &str, link: &DesignLink) -> bool {
     let Some(file_name) = file_name_str(file) else {
         return false;
     };
-    file_name == link_name && (link.importer.is_some() || solidcraft_io::is_design_path(file))
+    file_name == link_name && (link.importer.is_some() || super::design_link::is_link_design(file))
 }
 
 /// Whether the linked STEP import of `link` skips no placement, as a flattened import
@@ -2105,7 +2105,7 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             let content = content_res.ok().map(|d| format!("{CONTENT_DIGEST_PREFIX}{d}"));
             let digests = FileDigests::from_content_and_bytes(content, &bytes, need_whole);
             if let Some(stamp) = stamp
-                && (paths.is_some() || digests.content.is_some() || !solidcraft_io::is_design_path(&abs.to_string_lossy()))
+                && (paths.is_some() || digests.content.is_some() || !super::design_link::is_link_design(&abs.to_string_lossy()))
             {
                 store_cached_entry(abs, false, generation, DigestEntry { stamp, bytes_hash, digests: digests.clone(), link_paths: paths.clone() });
             }
@@ -4736,7 +4736,7 @@ pub(super) fn insert_importer(s: &Session, p: &Value, given: &str) -> Result<Opt
     let format = str_(p, "format");
     let design =
         Path::new(given).extension().and_then(|x| x.to_str()).is_some_and(|x| ["sc", "solidcraft", "json"].iter().any(|d| x.eq_ignore_ascii_case(d)));
-    if format.is_none() && design {
+    if format.is_none() && (design || crate::host_document::for_path(given).is_some()) {
         return Ok(None);
     }
     crate::plugin::importer_for(s, given, format)
@@ -6037,7 +6037,7 @@ fn link_mesh_feature_in<'a>(doc: &'a Document, comp: u64, link: &DesignLink) -> 
     // Compatibility for designs saved before relinking kept `MeshImport.file` in sync: a link
     // from a native design stores a design path, whereas a user-moved mesh names its own mesh file.
     doc.features.iter().find_map(|f| match &f.kind {
-        FeatureKind::MeshImport { file, meshes } if f.component == comp && f.id != link.feature && solidcraft_io::is_design_path(file) => {
+        FeatureKind::MeshImport { file, meshes } if f.component == comp && f.id != link.feature && super::design_link::is_link_design(file) => {
             Some((f.id, meshes.as_slice()))
         }
         _ => None,
@@ -6821,7 +6821,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let file = absolute(Path::new(given));
     // Any design Insert Design takes: a .sc container (or a legacy one) or a plain JSON design.
-    if !solidcraft_io::is_design_path(given) {
+    if !super::design_link::is_link_design(given) {
         return Err(bad(cmd, "choose a saved design (.sc or .json)"));
     }
     // A network or device path is judged from its text before the disk is asked anything.

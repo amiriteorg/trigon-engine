@@ -461,7 +461,7 @@ impl CycleWalkCache {
         #[cfg(test)]
         self.disk_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let before = *scan_left;
-        match solidcraft_io::read_design_link_paths_file(shown, root, scan_left) {
+        match link_paths_file(shown, root, scan_left) {
             Ok(Some(children)) => {
                 let charged = before.saturating_sub(*scan_left);
                 let children = Arc::new(children);
@@ -636,12 +636,12 @@ fn walk_component_cycles_with_limits(
             // A loop that does not pass through the destination: not closed by this write.
             continue;
         }
-        if removed == Some(location.0.as_path()) || !solidcraft_io::is_design_path(&shown) || !finished.insert(location.clone()) {
+        if removed == Some(location.0.as_path()) || !is_link_design(&shown) || !finished.insert(location.clone()) {
             continue;
         }
         let read = match cache {
             Some(cache) => cache.read_link_paths(&location.0, &shown, root, &mut scan_left),
-            None => match solidcraft_io::read_design_link_paths_file(&shown, root, &mut scan_left) {
+            None => match link_paths_file(&shown, root, &mut scan_left) {
                 Ok(Some(children)) => CachedLinkRead::Paths(Arc::new(children)),
                 Ok(None) => CachedLinkRead::BudgetExceeded,
                 Err(_) => CachedLinkRead::Unreadable,
@@ -773,6 +773,26 @@ pub(super) fn link_stat(file: &Path, design: Option<&str>) -> (Option<bool>, Opt
     }
 }
 
+pub(super) fn is_link_design(path: &str) -> bool {
+    solidcraft_io::is_design_path(path) || crate::host_document::for_path(path).is_some()
+}
+
+// The native reader can stream the link table. A host wrapper needs the whole file,
+// so charge its full length against the graph walk before unwrapping it.
+fn link_paths_file(path: &str, from: Option<&str>, left: &mut u64) -> Result<Option<Vec<String>>, ()> {
+    let Some(host) = crate::host_document::for_path(path) else {
+        return solidcraft_io::read_design_link_paths_file(path, from, left).map_err(|_| ());
+    };
+    let stat = solidcraft_io::vfs::design_path_stat(path, from).ok_or(())?.map_err(|_| ())?;
+    let (_, length) = stat.stamp.ok_or(())?;
+    let Some(remaining) = left.checked_sub(length) else { return Ok(None) };
+    *left = remaining;
+    let limit = solidcraft_io::limits::max_design_bytes().min(usize::try_from(length).unwrap_or(usize::MAX));
+    let bytes = solidcraft_io::vfs::read_design_path(path, from, limit).map_err(|_| ())?;
+    let inner = host.unwrap(bytes).map_err(|_| ())?;
+    solidcraft_io::read_design_link_paths_bytes(&inner.design).map(Some).map_err(|_| ())
+}
+
 /// The bytes of the linked design at `file`, linked from the design saved at `design`, read
 /// through the folders the caller may use, or why they can't be: a network location not allowed
 /// or a device (judged from the path's text before anything is read), not a design or STEP file
@@ -786,7 +806,7 @@ pub(super) fn read_linked_file(file: &Path, design: Option<&str>, any: bool) -> 
     }
     // A linked STEP file is read under the STEP size limit; every other link is a design.
     let step = any || super::component_link::is_step_source(&shown);
-    if !step && !solidcraft_io::is_design_path(&shown) {
+    if !step && !is_link_design(&shown) {
         return Err(problem(LinkState::Unreadable, format!("{shown}: not a .{} design", solidcraft_io::DESIGN_EXT)));
     }
     let (kind, limit) = if step {
@@ -794,7 +814,13 @@ pub(super) fn read_linked_file(file: &Path, design: Option<&str>, any: bool) -> 
     } else {
         (solidcraft_io::limits::Kind::Design, solidcraft_io::limits::max_design_bytes())
     };
-    solidcraft_io::vfs::read_design_path(&shown, design, limit).map_err(|e| io_problem(&shown, &solidcraft_io::limits::explain(kind, e)))
+    let bytes =
+        solidcraft_io::vfs::read_design_path(&shown, design, limit).map_err(|e| io_problem(&shown, &solidcraft_io::limits::explain(kind, e)))?;
+    if !step && let Some(host) = crate::host_document::for_path(&shown) {
+        // Only opening a document adopts its studio. Linking must leave the parent alone.
+        return host.unwrap(bytes).map(|file| file.design).map_err(|e| problem(LinkState::Unreadable, format!("{shown}: {e}")));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
