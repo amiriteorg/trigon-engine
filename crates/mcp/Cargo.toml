@@ -9,7 +9,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-solidcraft-engine = { workspace = true }
+solidcraft-engine = { workspace = true, features = ["mcp-server"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]

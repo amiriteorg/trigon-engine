@@ -9,24 +9,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::render::StandardView;
 use solidcraft_engine::view::Guides;
 
-/// Something that answers control-channel methods: `engine.execute`, `engine.commands`,
-/// `document.inspect`, `ui.view`, `ui.render`, `ui.screenshot`, `control.running`.
-pub trait Backend {
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String>;
-    /// True when a real window is attached (`ui.screenshot` can capture it).
-    fn has_ui(&self) -> bool;
-    fn describe(&self) -> String;
-    /// The open design's file, when this side knows it (its folder joins the agent's folders,
-    /// see `vfs::PathScope::with_design`). A running app adds its own, so `Remote` says nothing.
-    fn design_path(&self) -> Option<String> {
-        None
-    }
-    /// Commands run in this process, on this thread (the kernel's time in them can be measured
-    /// here, #1833).
-    fn in_process(&self) -> bool {
-        false
-    }
-}
+use solidcraft_engine::mcp::{Backend, NOT_RUNNING};
 
 /// Longest reply line accepted from the app.
 const MAX_REPLY: u64 = 64 << 20;
@@ -48,10 +31,6 @@ pub struct Remote {
     /// launch of the app makes a new one (docs/control-protocol.md).
     explicit_token: Option<String>,
 }
-
-/// How a tool error starts when no app listens at the bridged address. The agent reads it, and
-/// `batch` uses it to tell "never sent" from "sent, reply lost".
-pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
 impl Remote {
     /// Connect to the app at `addr`, with its control token found the usual way

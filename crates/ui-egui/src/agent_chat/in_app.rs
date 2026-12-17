@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use super::process::AgentProcess;
 use super::transport::FromAgent;
 use crate::ControlRequest;
+use solidcraft_engine::mcp as solidcraft_mcp;
 
 /// How long one call may wait for the window: as long as the chat's own endpoint lets a request
 /// wait (a person may be deciding on it).

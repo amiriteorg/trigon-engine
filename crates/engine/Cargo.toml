@@ -9,6 +9,8 @@ license.workspace = true
 workspace = true
 
 [features]
+# Transport-independent MCP dispatch shared by the CLI and the native agent chat.
+mcp-server = []
 # Turns on the parameter-contract audit recorder (`SOLIDCRAFT_PARAM_AUDIT`, see
 # `src/schema/record.rs`), for checking a new contract against the whole test suite.
 param-audit = []
