@@ -1,6 +1,5 @@
-//! `cargo xtask test`: build the workspace's tests once, then run every test binary at the same
-//! time. `cargo test` runs them one after another, so one slow binary held up all the others;
-//! the doc tests and any other `side` jobs run alongside on their own thread.
+//! `cargo xtask test` builds the workspace tests once and runs the binaries in a bounded pool.
+//! The doc tests and any other `side` jobs run alongside on their own thread.
 
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -23,14 +22,26 @@ pub fn run(cargo_args: &[&str], test_args: &[&str], side: Vec<(String, Command)>
     let start = Instant::now();
     let (tx, rx) = mpsc::channel::<(String, Result<String, String>, f64)>();
     let mut failed = Vec::new();
+    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for b in &bins {
+        // A separate full-size libtest pool per executable can starve the short-lived
+        // child processes used by agent discovery. Share the CPU budget across binaries.
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        let workers = cpus.min(4).min(bins.len());
+        let next = &next;
+        let bins = &bins;
+        for _ in 0..workers {
             let tx = tx.clone();
             scope.spawn(move || {
-                let t0 = Instant::now();
-                let mut c = Command::new(&b.exe);
-                c.args(test_args).current_dir(&b.dir).env("CARGO_MANIFEST_DIR", &b.dir);
-                let _ = tx.send((b.label.clone(), finish(c), t0.elapsed().as_secs_f64()));
+                while let Some(b) = bins.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let t0 = Instant::now();
+                    let mut c = Command::new(&b.exe);
+                    if std::env::var_os("RUST_TEST_THREADS").is_none() {
+                        c.env("RUST_TEST_THREADS", (cpus / workers).to_string());
+                    }
+                    c.args(test_args).current_dir(&b.dir).env("CARGO_MANIFEST_DIR", &b.dir);
+                    let _ = tx.send((b.label.clone(), finish(c), t0.elapsed().as_secs_f64()));
+                }
             });
         }
         let tx_side = tx.clone();
