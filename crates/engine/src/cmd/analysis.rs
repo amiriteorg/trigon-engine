@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("analysis.static_stress
 /// Typical room-temperature properties of the built-in materials (public handbook values):
 /// Young's modulus and yield strength in MPa, Poisson's ratio. Wood is left out: its stiffness
 /// depends on the grain direction. Glass and cast iron are brittle: no yield strength.
-const ELASTIC: [(&str, f64, f64, Option<f64>); 12] = [
+const ELASTIC: &[(&str, f64, f64, Option<f64>)] = &[
     ("Steel", 200_000.0, 0.30, Some(250.0)),
     ("Stainless Steel", 193_000.0, 0.29, Some(215.0)),
     ("Aluminum", 69_000.0, 0.33, Some(276.0)),
