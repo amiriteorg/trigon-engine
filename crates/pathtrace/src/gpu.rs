@@ -561,12 +561,16 @@ impl Tracer {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
         self.wait(index)?;
-        match rx.try_recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(Error::Gpu(format!("reading the image back: {e}"))),
-            Err(_) => return Err(Error::Gpu("reading the image back without waiting is not supported here".into())),
-        }
+        // Another thread polling the same device can collect the callback and
+        // deliver it after our poll returns. Keep both waits within one budget.
+        #[cfg(not(target_arch = "wasm32"))]
+        let mapped = rx.recv_timeout(WAIT.saturating_sub(started.elapsed())).map_err(|e| Error::Gpu(format!("waiting for image readback: {e}")))?;
+        #[cfg(target_arch = "wasm32")]
+        let mapped = rx.try_recv().map_err(|_| Error::Gpu("reading the image back without waiting is not supported here".into()))?;
+        mapped.map_err(|e| Error::Gpu(format!("reading the image back: {e}")))?;
         let data = slice.get_mapped_range().map_err(|e| Error::Gpu(format!("reading the image back: {e}")))?;
         let mut out = reserve(size as usize)?;
         out.extend_from_slice(&data);
