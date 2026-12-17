@@ -220,11 +220,22 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Prune by bounding boxes first (sort and sweep), so the cost follows the pairs that can
     // touch rather than the square of the body count.
-    let body_box = |b: &&solidcraft_doc::ModelBody| b.body.exact_bounds().map(|bb| bb.inflated(2.0 * b.body.tolerance())).unwrap_or(Aabb3::EMPTY);
+    // An empty substitute for a failed box would silently clear every pair involving that body.
+    let body_box = |b: &&solidcraft_doc::ModelBody| {
+        let bb = b.body.exact_bounds().map_err(|e| bad(cmd, format!("could not bound `{}`: {e}", b.name)))?;
+        let bb = bb.inflated(2.0 * b.body.tolerance());
+        if bb.is_empty() || !bb.min.is_finite() || !bb.max.is_finite() {
+            return Err(bad(cmd, format!("could not bound `{}`: invalid bounds", b.name)));
+        }
+        Ok(bb)
+    };
     let boxes: Vec<Aabb3> = if bodies.len() > 1 {
-        solidcraft_kernel::map_on_threads(&bodies, 16, body_box).into_iter().map(|r| r.unwrap_or(Aabb3::EMPTY)).collect()
+        solidcraft_kernel::map_on_threads(&bodies, 16, body_box)
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err(bad(cmd, "could not bound a body: worker failed"))))
+            .collect::<Result<_>>()?
     } else {
-        bodies.iter().map(body_box).collect()
+        bodies.iter().map(body_box).collect::<Result<_>>()?
     };
     // Where each body sits (#5963): its occurrence path, for `exclude_pairs` and the reply.
     let paths: HashMap<String, Vec<u64>> = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
