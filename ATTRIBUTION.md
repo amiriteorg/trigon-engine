@@ -573,6 +573,12 @@ copied into SolidCraft.
 |---|---|---|
 | crates/ui-egui/src/viewport.rs (`nearest_quarter_turn`, `axis_view_orbit`) | N3MI-DG's [PR #101](https://github.com/bherbruck/solidcraft/pull/101): [minimal TOP/BOTTOM turns](https://github.com/bherbruck/solidcraft/commit/c28e780f52490784ef5886f094b9d3f6d10c3e3f) and [drag-to-orbit](https://github.com/bherbruck/solidcraft/commit/f30b30be6ecc4e2e6544a851243137c01a354934), adapted to the axis gizmo | MIT OR Apache-2.0 |
 
+## Full revolutions
+
+The full-turn sweep and rational arc in `crates/kernel/src/build.rs` adapt
+`whole_rsweep` and `unit_circle_arc` from [truck-modeling 0.6.0](https://github.com/ricosjp/truck)
+(RICOS Co. Ltd., Apache-2.0) to share rotation values with surface rephasing.
+
 ## Vendored third-party code
 
 | Directory | Source | Licence | Changes |

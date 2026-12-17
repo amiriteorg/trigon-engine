@@ -111,6 +111,21 @@ fn union_and_intersect() {
 }
 
 #[test]
+fn revolve_patch_rotation_and_neighbouring_seam_angles() {
+    // Sine and cosine evaluated by Taylor series at 85 decimal digits, then
+    // rounded once to binary64. Projection can return either adjacent angle.
+    let third = std::f64::consts::TAU / 3.0;
+    for (angle, sin, cos) in [
+        (third.next_down(), 0.866_025_403_784_438_9, -0.499_999_999_999_999_4),
+        (third, 0.866_025_403_784_438_7, -0.499_999_999_999_999_8),
+        (third.next_up(), 0.866_025_403_784_438_5, -0.500_000_000_000_000_2),
+    ] {
+        assert_eq!(crate::build::sweep_sin_cos(angle), (sin, cos));
+        assert_eq!(crate::build::sweep_sin_cos(-angle), (-sin, cos));
+    }
+}
+
+#[test]
 fn revolve_washer_and_sphere() {
     let r =
         Region2 { outer: Loop2::polygon(&[Vec2::new(10.0, 0.0), Vec2::new(15.0, 0.0), Vec2::new(15.0, 5.0), Vec2::new(10.0, 5.0)]), holes: vec![] };
