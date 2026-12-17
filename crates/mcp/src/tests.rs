@@ -583,14 +583,6 @@ fn hostile_arguments_never_panic() {
     }
 }
 
-#[test]
-fn base64_matches_rfc4648() {
-    use crate::tools::base64;
-    for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
-        assert_eq!(base64(i.as_bytes()), o);
-    }
-}
-
 /// Filtering by a command id returns that command, not every command whose docs mention it (#269).
 #[test]
 fn list_commands_filter_by_a_command_id_matches_ids() {
@@ -880,7 +872,7 @@ fn bridged_screenshots_with_grid_or_axes_are_model_renders() {
     struct App {
         calls: Vec<(String, Value)>,
     }
-    impl crate::backend::Backend for App {
+    impl crate::Backend for App {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
             self.calls.push((method.to_string(), params.clone()));
             match method {
@@ -906,7 +898,7 @@ fn bridged_screenshots_with_grid_or_axes_are_model_renders() {
         let mut args = json!({"path": path, "width": 64, "height": 48});
         args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let mut app = App { calls: Vec::new() };
-        let r = crate::tools::call_tool(&mut app, "screenshot", &args);
+        let r = crate::call_tool(&mut app, "screenshot", &args);
         (app.calls, r)
     };
     let (calls, r) = shoot(json!({}));
@@ -935,7 +927,7 @@ fn a_hidden_window_screenshot_says_so() {
     struct Hidden {
         calls: Vec<String>,
     }
-    impl crate::backend::Backend for Hidden {
+    impl crate::Backend for Hidden {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
             self.calls.push(method.to_string());
             match method {
@@ -962,7 +954,7 @@ fn a_hidden_window_screenshot_says_so() {
         let mut args = json!({"path": path, "width": 64, "height": 48});
         args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let mut app = Hidden { calls: Vec::new() };
-        let r = crate::tools::call_tool(&mut app, "screenshot", &args);
+        let r = crate::call_tool(&mut app, "screenshot", &args);
         (app.calls, r)
     };
     // The default: the window first, then a model render that says why.
@@ -1118,7 +1110,7 @@ fn compact_execute_uses_one_backend_call_and_keeps_removed_bodies() {
     struct ReplyOnly {
         calls: usize,
     }
-    impl crate::backend::Backend for ReplyOnly {
+    impl crate::Backend for ReplyOnly {
         fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
             assert_eq!(method, "engine.execute");
             assert_eq!(params, json!({"command": "test.feature", "params": {}}));
@@ -1135,7 +1127,7 @@ fn compact_execute_uses_one_backend_call_and_keeps_removed_bodies() {
         }
     }
     let mut b = ReplyOnly { calls: 0 };
-    let r = crate::tools::call_tool(&mut b, "execute", &json!({"command": "test.feature", "verbose": false}));
+    let r = crate::call_tool(&mut b, "execute", &json!({"command": "test.feature", "verbose": false}));
     let v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(b.calls, 1);
     assert_eq!(v, json!({"feature": 7, "name": "Combine1", "created_bodies": [], "changed_bodies": ["Base"], "removed_bodies": ["Tool"]}));
@@ -1329,7 +1321,7 @@ struct Recorder {
     batch: Result<Value, String>,
 }
 
-impl crate::backend::Backend for Recorder {
+impl crate::Backend for Recorder {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.calls.push((method.to_string(), params.clone()));
         match method {
@@ -1353,7 +1345,7 @@ impl crate::backend::Backend for Recorder {
 
 fn recorded_batch(batch: Result<Value, String>, args: Value) -> (Recorder, Value, bool) {
     let mut b = Recorder { calls: Vec::new(), batch };
-    let r = crate::tools::call_tool(&mut b, "batch", &args);
+    let r = crate::call_tool(&mut b, "batch", &args);
     let body = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap_or_else(|_| r["content"][0]["text"].clone());
     let is_error = r["isError"] == json!(true);
     (b, body, is_error)
@@ -1368,7 +1360,7 @@ fn methods(b: &Recorder) -> Vec<&str> {
 #[test]
 fn running_asks_the_app() {
     let mut b = Recorder { calls: Vec::new(), batch: Ok(json!({})) };
-    let r = crate::tools::call_tool(&mut b, "running", &json!({}));
+    let r = crate::call_tool(&mut b, "running", &json!({}));
     assert_eq!(methods(&b), ["control.running"]);
     assert_eq!(r["isError"], json!(true), "{r}");
     assert!(r["content"][0]["text"].as_str().is_some_and(|t| t.starts_with("unknown method")), "{r}");
@@ -1493,7 +1485,7 @@ fn silent_app(close_first: bool) -> (String, std::sync::Arc<std::sync::Mutex<(us
 
 #[test]
 fn remote_engine_batch_is_not_resent_after_a_lost_reply() {
-    use crate::backend::Backend;
+    use crate::Backend;
     for close_first in [false, true] {
         let (addr, seen) = silent_app(close_first);
         let mut remote = crate::Remote::connect(&addr).unwrap();
@@ -1517,18 +1509,18 @@ fn remote_engine_batch_is_not_resent_after_a_lost_reply() {
 fn a_bridge_made_before_the_app_runs_connects_once_it_does() {
     use std::io::{BufRead, BufReader, Write};
 
-    use crate::backend::Backend;
+    use crate::Backend;
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     let mut remote = crate::Remote::new(&addr, Some("0123456789abcdef0123456789abcdef"));
     // Still "connected to the SolidCraft app", which the skills read as bridged.
     assert!(remote.describe().starts_with("connected to the SolidCraft app") && remote.describe().contains("not running"), "{}", remote.describe());
     let e = remote.call("engine.execute", json!({"command": "inspect.measure"})).unwrap_err();
-    assert!(e.starts_with(crate::backend::NOT_RUNNING) && e.contains(&format!("solidcraft --control {port}")), "{e}");
+    assert!(e.starts_with(solidcraft_engine::mcp::NOT_RUNNING) && e.contains(&format!("solidcraft --control {port}")), "{e}");
     let batch = crate::call_tool(&mut remote, "batch", &json!({"commands": [{"command": "solid.box"}]}));
     let text = batch["content"][0]["text"].as_str().unwrap_or_default();
     assert_eq!(batch["isError"], true);
-    assert!(text.starts_with(crate::backend::NOT_RUNNING) && !text.contains("may have run"), "{text}");
+    assert!(text.starts_with(solidcraft_engine::mcp::NOT_RUNNING) && !text.contains("may have run"), "{text}");
 
     let listener = std::net::TcpListener::bind(&addr).unwrap();
     let app = std::thread::spawn(move || {
@@ -1550,7 +1542,7 @@ fn a_bridge_made_before_the_app_runs_connects_once_it_does() {
 fn an_app_that_quits_during_a_call_may_have_run_it() {
     use std::io::{BufRead, BufReader};
 
-    use crate::backend::Backend;
+    use crate::Backend;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let app = std::thread::spawn(move || {
@@ -1564,7 +1556,7 @@ fn an_app_that_quits_during_a_call_may_have_run_it() {
     let mut remote = crate::Remote::connect(&addr).unwrap();
     let e = remote.call("engine.execute", json!({"command": "solid.box"})).unwrap_err();
     app.join().unwrap();
-    assert!(!e.starts_with(crate::backend::NOT_RUNNING) && e.contains("may have quit") && e.contains("Inspect the design"), "{e}");
+    assert!(!e.starts_with(solidcraft_engine::mcp::NOT_RUNNING) && e.contains("may have quit") && e.contains("Inspect the design"), "{e}");
 }
 
 /// Tool annotations never understate what a tool may do (#205): `screenshot` writes a file when

@@ -15,6 +15,8 @@ pub mod frames;
 pub mod fuzz;
 pub mod host_document;
 pub mod licences;
+#[cfg(any(feature = "mcp-server", test))]
+pub mod mcp;
 pub mod occurrences;
 pub mod params;
 pub mod product_scene;

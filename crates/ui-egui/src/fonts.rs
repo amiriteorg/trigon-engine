@@ -1005,7 +1005,7 @@ mod tests {
         // Both installations happen before the first frame, like a fast cached web fetch.
         assert!(install_cjk_font_for(
             &ctx,
-            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf")).to_vec(),
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf")).to_vec(),
             "ja",
         ));
         let installed = ctx.data(|d| d.get_temp::<FontDefinitions>(installed_fonts_id())).unwrap();
@@ -1028,7 +1028,7 @@ mod tests {
 
     #[test]
     fn japanese_and_chinese_fallbacks_cover_semibold_text() {
-        let japanese = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf"));
+        let japanese = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf"));
         let chinese = find_system_chinese_font();
         for language in ["ja", "zh"] {
             let mut fonts = base_font_definitions();
@@ -1244,7 +1244,7 @@ mod tests {
     }
 
     fn japanese_font_bytes() -> Vec<u8> {
-        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf")).unwrap()
+        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../vendor/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf")).unwrap()
     }
 
     #[test]

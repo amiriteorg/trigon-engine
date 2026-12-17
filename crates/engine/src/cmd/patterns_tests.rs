@@ -614,7 +614,11 @@ fn a_ring_of_patterned_slots_is_cut_at_once() {
     run(&mut s, "solid.cylinder", json!({"radius": 34, "height": 20, "base": [0, 0, 0], "body_name": "Ring"}));
     run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 20, "base": [0, 0, 0], "operation": "cut", "targets": ["Ring"]}));
     let before = volume(&mut s);
-    run(&mut s, "solid.box", json!({"length": 4, "width": 1.5, "height": 10, "center": [34, 0, 10], "operation": "cut", "targets": ["Ring"], "name": "Slot"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 4, "width": 1.5, "height": 10, "center": [34, 0, 10], "operation": "cut", "targets": ["Ring"], "name": "Slot"}),
+    );
     let started = std::time::Instant::now();
     run(&mut s, "solid.pattern.circular", json!({"features": ["Slot"], "axis": "Z", "count": 36}));
     let took = started.elapsed();

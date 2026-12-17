@@ -1,5 +1,5 @@
 // No framework, build step, external resources or model integration.
-const S = @@STATE@@;
+const S = /*@@STATE@@*/ null;
 const fin = new Set(S.final);
 const notes = {...S.notes};
 let base = {final: [...S.final].sort(), notes: {...notes}};

@@ -1,0 +1,47 @@
+name: Binary budget
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  binary-budget:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Limit new binary objects across all PR commits to 5 MB
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: python
+        run: |
+          import os
+          import subprocess
+
+          # Include files deleted later in the PR. Renames and duplicate blobs cost nothing.
+          objects = subprocess.check_output(
+              ["git", "rev-list", "--objects", "--no-object-names", os.environ["BASE"] + "..HEAD"]
+          )
+          info = subprocess.check_output(["git", "cat-file", "--batch-check"], input=objects)
+          total = 0
+          for line in info.splitlines():
+              oid, kind, size = line.decode("ascii").split()
+              if kind != "blob":
+                  continue
+              # Use Git's NUL-byte heuristic independently of contributor-controlled attributes.
+              with subprocess.Popen(["git", "cat-file", "blob", oid], stdout=subprocess.PIPE) as blob:
+                  prefix = blob.stdout.read(8000)
+                  if len(prefix) != min(8000, int(size)):
+                      raise RuntimeError(f"Could not read {oid}")
+              if b"\0" in prefix:
+                  total += int(size)
+                  print(f"{oid}  {size} bytes")
+          print(f"New binary data: {total:,} bytes")
+          if total > 5_000_000:
+              raise SystemExit("Binary budget exceeded. Commit sources and publish outputs as release assets.")

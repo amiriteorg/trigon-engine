@@ -2,14 +2,14 @@
 
 use std::io::{BufRead, Write};
 
-use serde_json::{Value, json};
 /// Longest accepted request line, shared with the control server.
-use solidcraft_engine::MAX_LINE;
+use crate::MAX_LINE;
+use serde_json::{Value, json};
 
-use solidcraft_engine::io::vfs::{self, PathScope};
+use crate::io::vfs::{self, PathScope};
 
-use crate::backend::Backend;
-use crate::tools::{call_tool, check_arguments, tool_definitions};
+use super::Backend;
+use super::tools::{call_tool, check_arguments, tool_definitions};
 
 /// The newest protocol revision we speak; offered when the client asks for one we don't know.
 pub const PROTOCOL_VERSION: &str = "2025-06-18";

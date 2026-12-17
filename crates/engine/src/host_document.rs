@@ -134,6 +134,15 @@ mod tests {
         assert!(bytes.starts_with(b"HOSTlooks v1\0"), "the host's part leads the file");
 
         *host.note.write().map_err(|e| e.to_string())? = String::new();
+        let mut assembly = Session::new(Document::new("Assembly"));
+        assembly.execute("component.insert_design", &json!({"path": path})).map_err(|e| e.to_string())?;
+        let links = assembly.execute("component.links", &json!({})).map_err(|e| e.to_string())?;
+        assert_eq!(links["links"][0]["found"], true);
+        let destination = dir.join("parent.hosttest");
+        let snapshot = assembly.design_at(destination.to_str());
+        assert_eq!(snapshot.links.values().next().map(|link| link.path.as_str()), Some("part.hosttest"));
+        assert_eq!(assembly.doc.links.values().next().map(|link| link.path.as_str()), Some(path.as_str()));
+        assert!(host.note.read().map_err(|e| e.to_string())?.is_empty(), "linking must not adopt the source note");
         let mut opened = Session::new(Document::new("Other"));
         let r = opened.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         assert_eq!(r["features"], json!(features));

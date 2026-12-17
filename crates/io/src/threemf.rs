@@ -752,9 +752,28 @@ fn flatten<'a>(
         out.color = o.material.and_then(|(g, i)| m.materials.get(&g).and_then(|g| g.get(i).copied().flatten()));
     }
     stack.push((part, id));
+    // A validated empty subtree contributes no vertices at any transform. For repeated
+    // siblings the ancestors are identical and its first material has already been applied.
+    // Charge its entire placement cost each time, including nested components.
+    let mut empty = None;
     for c in &o.components {
         // Without `p:path` a component is in the part that names it, not in the root.
-        flatten(pkg, c.part.as_ref().map_or(part, |p| p.key.as_str()), c.id, &compose(&c.xf, xf), out, stack, total)?;
+        let child = c.part.as_ref().map_or(part, |p| p.key.as_str());
+        if let Some((key, cost)) = empty
+            && key == (child, c.id)
+        {
+            *total = total.saturating_add(cost);
+            if *total > MAX_ELEMENTS {
+                return bad("too many triangles or placements after placing components");
+            }
+            continue;
+        }
+        let before = *total;
+        let triangles = out.triangles.len();
+        flatten(pkg, child, c.id, &compose(&c.xf, xf), out, stack, total)?;
+        if out.triangles.len() == triangles {
+            empty = Some(((child, c.id), *total - before));
+        }
     }
     stack.pop();
     Ok(())
