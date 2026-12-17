@@ -1,0 +1,30 @@
+name: Alchemi review
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alchemi-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Review proposed changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Fetch both revisions without retaining credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Compare the pull request with its merge base
+        uses: amiriteorg/alchemi/packages/alchemi-action@55ed91d795df735322ec3c8f3674ac50437ae073
+        with:
+          publish: 'false'
+          paused: ${{ vars.ALCHEMI_PAUSED || 'false' }}
