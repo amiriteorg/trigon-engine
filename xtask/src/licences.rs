@@ -170,7 +170,7 @@ fn render(root: &Path, crates: &[Crate]) -> String {
          - LiberationSans-Regular.ttf (assets/fonts/liberation-sans/LiberationSans-Regular.ttf)\n  \
            Copyright 2012 Red Hat, Inc. (Liberation Fonts 2.x; digitized data Google)\n  \
            Source: https://github.com/liberationfonts\n\n\
-         - BIZUDPGothic-Regular.ttf (assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf)\n  \
+         - BIZUDPGothic-Regular.ttf (vendor/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf)\n  \
            Copyright 2022 The BIZ UDGothic Project Authors (https://github.com/googlefonts/morisawa-biz-ud-mincho)\n  \
            Source: https://github.com/googlefonts/morisawa-biz-ud-gothic\n\n\
          - IBMPlexSans-Variable.ttf (assets/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf)\n  \
@@ -180,7 +180,7 @@ fn render(root: &Path, crates: &[Crate]) -> String {
            Copyright 2017 IBM Corp. with Reserved Font Name \"Plex\"\n  \
            Source: https://github.com/IBM/plex\n\n"
     );
-    let ofl_path = root.join("assets/fonts/biz-udp-gothic/OFL.txt");
+    let ofl_path = root.join("vendor/fonts/biz-udp-gothic/OFL.txt");
     let fallback_path = root.join("assets/fonts/liberation-sans/OFL.txt");
     let ofl_text = std::fs::read_to_string(&ofl_path).or_else(|_| std::fs::read_to_string(&fallback_path)).unwrap_or_default();
     let ofl_clean = ofl_text.replace("\r\n", "\n").trim().to_string();
