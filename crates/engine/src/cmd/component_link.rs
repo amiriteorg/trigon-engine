@@ -104,6 +104,21 @@ pub(super) fn rebased(doc: &Document, from: Option<&str>, to: &str) -> std::coll
     doc.links.iter().map(|(c, l)| (*c, DesignLink { path: stored(Some(to), &resolve(from, &l.path)), feature: l.feature })).collect()
 }
 
+impl Session {
+    /// A snapshot for a host saving through a temporary file. Only the outgoing
+    /// design should use the destination as its base directory.
+    pub fn design_at(&self, path: Option<&str>) -> std::borrow::Cow<'_, Document> {
+        let mut design = self.design();
+        if let Some(to) = path {
+            let links = rebased(&design, self.path.as_deref(), to);
+            if links != design.links {
+                design.to_mut().links = links;
+            }
+        }
+        design
+    }
+}
+
 /// The solid bodies of the design at `file`, evaluated, as an Import feature.
 fn linked_bodies(file: &Path, own: Option<&str>) -> Result<(String, solidcraft_io::StepFeature)> {
     let shown = file.display().to_string();
@@ -111,6 +126,11 @@ fn linked_bodies(file: &Path, own: Option<&str>) -> Result<(String, solidcraft_i
         return Err(EngineError::Other(format!("{shown}: a design can't be linked into itself")));
     }
     let bytes = solidcraft_io::vfs::read(&shown, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
+    // A linked part contributes geometry. Only opening it adopts the host's session state.
+    let bytes = match crate::host_document::for_path(&shown) {
+        Some(host) => host.unwrap(bytes).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?.design,
+        None => bytes,
+    };
     let doc = solidcraft_io::read_design(&bytes).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
     let name = doc.name.clone();
     let part = Session::new(doc);
