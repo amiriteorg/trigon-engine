@@ -297,6 +297,8 @@ fn services(cc: &eframe::CreationContext<'_>) -> Services {
         restore_file: None,
         download_design: None,
         browser_files: None,
+        host_workspaces: Vec::new(),
+        product_looks: None,
         agent_http: Some(std::sync::Arc::new(agent_http)),
         secrets: Some(std::sync::Arc::new(Keychain)),
         show_in_folder: Some(Box::new(|path| {
