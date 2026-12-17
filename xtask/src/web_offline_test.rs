@@ -15,7 +15,7 @@
 //!    page whose code can't be fetched);
 //! 5. the same for build v3: v1 starts, and v2's unfinished download is dropped (failed updates
 //!    don't pile up);
-//! 6. build v2 deployed again: its page fails at once while its other files are held back:
+//! 6. build v2 deployed again: its page fails while other files are held back:
 //!    v1 starts, and once they are let go its download doesn't stay in progress (so it can be
 //!    dropped);
 //! 7. v3's files download, but v4 is deployed meanwhile (its `index.html` comes): v1 starts, and
@@ -255,13 +255,14 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
 
     let name2_ = cache_name(PREFIX, &kept.get(1).map(|(v, _)| v.clone()).unwrap_or_default());
     let asked = server.slow.load(Ordering::SeqCst);
-    server.set(Mode::FailFast(v2.clone()));
+    let expected = asked + kept.get(1).map_or(0, |(_, n)| n.saturating_sub(1));
+    server.set(Mode::FailPage(v2.clone(), expected));
     let t = launch(&mut cdp, "v1")?;
     // The other files of v2 are asked for (and held) around the page's failure; let them go.
-    server.wait_asked_slowly(asked + kept.get(1).map_or(0, |(_, n)| n.saturating_sub(1)))?;
+    server.wait_asked_slowly(expected)?;
     server.release();
     wait_for(&mut cdp, &state_js, "no download is left marked in progress", |s| s["caches"].get(&name2_).is_some() && s["filling"] == json!([]))?;
-    step("one file fails at once, others are still coming: v1 starts; v2's isn't left in progress", t);
+    step("one file fails, others are still coming: v1 starts; v2's isn't left in progress", t);
 
     server.set(Mode::Mixed(v3.clone(), v4.clone()));
     let t = launch(&mut cdp, "v1")?;
@@ -497,6 +498,11 @@ fn stand_in(dir: &Path, build: &str, registration: &str) -> Result<(), String> {
     let page = format!(
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Offline test</title></head>\n<body>\n<script src=\"app-{build}.js\"></script>\n<script src=\"shared.js\"></script>\n{registration}\n</body>\n</html>\n"
     );
+    // Eight assets plus the page, as in the release build. Chrome queues some of these
+    // behind its six HTTP/1 connections to our test server.
+    for i in 0..6 {
+        write(&format!("asset-{i}.txt"), build.to_owned())?;
+    }
     write("index.html", mark(&page, build)?)?;
     write(&format!("app-{build}.js"), format!("document.documentElement.dataset.started = \"{build}\";\n"))?;
     write("shared.js", format!("document.documentElement.dataset.shared = \"{build}\";\n"))?;
@@ -559,8 +565,8 @@ enum Mode {
     /// no build changes) is served: the browser would make a request for the second build's copy
     /// wait for the held one, and the launch of the second build must not depend on the first.
     SlowFiles(PathBuf, PathBuf),
-    /// Like SlowFiles, but `index.html` fails at once (and isn't counted as asked for).
-    FailFast(PathBuf),
+    /// Fail the page with the last two assets still in flight. The count excludes the page.
+    FailPage(PathBuf, usize),
     /// A sign-in in front of the app (an expired session): every request is redirected to
     /// SIGN_IN on another origin.
     SignIn,
@@ -573,7 +579,7 @@ struct Server {
     slow: Arc<AtomicUsize>,
     /// How many `build.json` requests were held in Mode::SlowCheck.
     checks: Arc<AtomicUsize>,
-    /// Closed by Mode::SlowFiles, Mode::FailFast and Mode::SlowCheck: their held files wait until it opens
+    /// Closed by Mode::SlowFiles, Mode::FailPage and Mode::SlowCheck: their held files wait until it opens
     /// (`Server::release`, or the first held `build.json`).
     gate: Arc<Gate>,
 }
@@ -635,13 +641,13 @@ impl Server {
         Err(format!("only {} of {n} slow files were asked for", self.slow.load(Ordering::SeqCst)))
     }
 
-    /// Let go of the files held back in Mode::SlowFiles and Mode::FailFast.
+    /// Let go of the files held back in Mode::SlowFiles and Mode::FailPage.
     fn release(&self) {
         self.gate.set(true);
     }
 
     fn set(&self, mode: Mode) {
-        if matches!(mode, Mode::SlowFiles(..) | Mode::FailFast(_) | Mode::SlowCheck(_)) {
+        if matches!(mode, Mode::SlowFiles(..) | Mode::FailPage(..) | Mode::SlowCheck(_)) {
             self.gate.set(false);
         }
         if let Ok(mut m) = self.mode.lock() {
@@ -718,12 +724,18 @@ fn answer(mut stream: TcpStream, shared: &Mutex<Mode>, seen: &Counters, elsewher
             }
             (dir, false, false)
         }
-        Mode::FailFast(dir) => {
+        Mode::FailPage(dir, expected) => {
+            // Chrome queues requests beyond six connections. A failed fetch cancels queued
+            // siblings, so let earlier assets through and fail the page only once all have
+            // reached us. Keep two responses blocked until the fallback has launched.
             if file == Some("index.html") {
+                let start = Instant::now();
+                while seen.slow.load(Ordering::SeqCst) < expected && start.elapsed() < LAUNCH_TIMEOUT {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 return;
             }
-            if !small {
-                seen.slow.fetch_add(1, Ordering::SeqCst);
+            if !small && seen.slow.fetch_add(1, Ordering::SeqCst) >= expected.saturating_sub(2) {
                 seen.gate.pass();
             }
             (dir, false, false)
