@@ -564,11 +564,11 @@ pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &e
         app.viewport.orbit_from = None;
     }
     if let Some(coast) = app.viewport.coast {
-        let (pressed, key, dt) = ui.input(|i| {
-            (i.pointer.any_pressed(), i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })), i.stable_dt)
-        });
+        let (pressed, key, dt) =
+            ui.input(|i| (i.pointer.any_pressed(), i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })), i.stable_dt));
         // Any other touch, key or navigation stops it.
-        let stop = pressed || key || dragging || motion.is_some() || !caps.orbit || pinch != 1.0 || twist != 0.0 || pan != egui::Vec2::ZERO || scroll != 0.0;
+        let stop =
+            pressed || key || dragging || motion.is_some() || !caps.orbit || pinch != 1.0 || twist != 0.0 || pan != egui::Vec2::ZERO || scroll != 0.0;
         app.viewport.coast = if stop { None } else { coast.step(app, rect, dt.min(0.1)) };
         if app.viewport.coast.is_some() {
             ui.ctx().request_repaint();
