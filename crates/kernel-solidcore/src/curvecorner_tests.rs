@@ -213,6 +213,25 @@ fn chamfers_meeting_at_a_corner_of_an_arc_wall() {
     assert!((got - want).abs() < want * 1e-3, "removed {got} vs {want}");
 }
 
+/// The end of the first round at a cusp belongs to the mitre, in either pick order.
+#[test]
+fn cusp_end_replays_the_two_original_edges() {
+    let body = arc_part();
+    let first = crate::fillet(&body, &[arc_top()], 2.0).unwrap();
+    let mut picks = crate::tangent_chain(&first, &[BACK]).unwrap();
+    assert_eq!(picks.len(), 2);
+    picks.reverse();
+    let after = crate::fillet(&first, &picks, 2.0).unwrap();
+    let together = crate::fillet(&body, &[arc_top(), BACK], 2.0).unwrap();
+    assert!(after.validity().is_empty());
+    assert_eq!(after.face_count(), together.face_count());
+    let volume = crate::measure(&after).unwrap().volume;
+    // Independent integration of the lesser of the cylinder and torus heights
+    // (SolidCore's fillet_rounds_meeting_at_a_knife_edge).
+    assert!((volume - 9518.6924).abs() < 1e-3, "{volume}");
+    assert!((volume - crate::measure(&together).unwrap().volume).abs() < 1e-8);
+}
+
 /// A fillet over an earlier one at the end of its edge, as a feature of its own: the new round
 /// ends in the earlier one (running on past it across the next face when the earlier one's end
 /// is shorter than the new round), taking off what the two take together.

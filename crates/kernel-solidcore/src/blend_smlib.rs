@@ -336,7 +336,7 @@ mod imp {
         body.require_brep(what)?;
         sizes_ok(what, sizes)?;
         let picked = resolve(body, edges)?;
-        let turns = in_turns(body, &picked, |b, group, at| {
+        let turns = in_turns(body, &picked, matches!(kind, Kind::Round(_)).then_some(sizes), |b, group, at| {
             let sizes: Vec<f64> = group.iter().filter_map(|&i| sizes.get(i).copied()).collect();
             blend_dropping(b, what, kind, at, &sizes)
         })?;
@@ -385,19 +385,39 @@ mod imp {
     /// pick by its place in `picked`, and those points), with the history composed over `body`,
     /// and whether `op` said each pick's edge was removed whole. Each group's blends end where
     /// their creases close, so a later group's edges are still there, unmoved. The result keeps no
-    /// [`crate::blend_corner::Rounds`]: no one blend made it. `None` where one blend takes every pick.
+    /// [`crate::blend_corner::Rounds`]: no one blend made it. Equal rounds meeting at a knife
+    /// edge also go in turns, with the second edge trimmed by the first. `None` where one
+    /// blend takes every pick.
     fn in_turns(
         body: &Body,
         picked: &Picked,
+        radii: Option<&[f64]>,
         mut op: impl FnMut(&Body, &[usize], &[Vec3]) -> Result<(Body, Vec<bool>)>,
     ) -> Result<Option<(Body, Vec<bool>)>> {
-        let Some(groups) = crate::blend::closing_groups(body, &picked.edges)? else { return Ok(None) };
+        let cusp = radii.and_then(|sizes| crate::blend_corner::cusp_groups(body, &picked.edges, sizes));
+        let groups = match &cusp {
+            Some(groups) => groups,
+            None => &match crate::blend::closing_groups(body, &picked.edges)? {
+                Some(groups) => groups,
+                None => return Ok(None),
+            },
+        };
         let mut out = body.clone();
         let mut history: Option<History> = None;
         let mut dropped = vec![false; picked.edges.len()];
         for (k, group) in groups.iter().enumerate() {
             let mut group = group.clone();
             let mut at: Vec<Vec3> = group.iter().filter_map(|&i| picked.points.get(i)).map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+            // At a cusp the first round can cut away the original midpoint.
+            // Follow the surviving edge through the first round's history.
+            if k > 0 && cusp.is_some() {
+                let source = group.first().and_then(|&i| picked.edges.get(i)).copied();
+                let middle = source.and_then(|edge| {
+                    let current = history.as_ref()?.edges.iter().position(|p| p.origins == [EdgeOrigin::Edge { operand: 0, edge }])?;
+                    exact_middle(&out, current)
+                });
+                at = vec![middle.ok_or_else(|| failed("fillet", "cusp", "the second edge has no surviving middle"))?];
+            }
             // an earlier blend may have joined pieces of a later group's edge (taking the seam
             // that cut them off its chain): each edge is picked once
             if k > 0
@@ -600,7 +620,7 @@ mod imp {
             };
             sides_along(b, at, d1, side, firsts).map(|b| (b, Vec::new()))
         };
-        if let Some((done, _)) = in_turns(body, &picked, turn)? {
+        if let Some((done, _)) = in_turns(body, &picked, None, turn)? {
             return Ok(done);
         }
         let second = match side {
@@ -625,7 +645,7 @@ mod imp {
 
     pub(super) fn two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
         let picked = resolve(body, edges)?;
-        if let Some((done, _)) = in_turns(body, &picked, |b, _, at| two_distances(b, at, distances, flip).map(|b| (b, Vec::new())))? {
+        if let Some((done, _)) = in_turns(body, &picked, None, |b, _, at| two_distances(b, at, distances, flip).map(|b| (b, Vec::new())))? {
             return Ok(done);
         }
         let tol = pick_tolerance(body);

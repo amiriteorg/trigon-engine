@@ -1,0 +1,1 @@
+blend: equal-radius rounds meeting at a convex cusp follow the surviving edge after the first round
