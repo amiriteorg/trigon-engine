@@ -21382,11 +21382,21 @@ mod tests {
     }
 
     fn hover_frame(app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        viewport_frame(app, ctx, events, false);
+    }
+
+    fn viewport_frame(app: &mut SolveApp, ctx: &egui::Context, events: Vec<egui::Event>, host_controls: bool) {
         let selected = app.highlighted();
         let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() },
             |ui| {
                 show(app, ui);
+                // The desktop host paints interactive controls after the viewport.
+                if host_controls {
+                    let rect = app.viewport.rect.unwrap();
+                    let mut controls = crate::view_tiles::controls_ui(ui, app.session.uid, app.docs.views.active().id, rect);
+                    show_host_controls(app, &mut controls, rect);
+                }
             },
         );
         // This headless frame checks interactions without applying textures to a renderer.
@@ -21576,8 +21586,8 @@ mod tests {
             let ctx = crate::fonts::test_context();
             let mut app = hover_app(false);
             app.preferences.touch_layout = touch;
-            hover_frame(&mut app, &ctx, vec![]);
-            hover_frame(&mut app, &ctx, vec![]);
+            viewport_frame(&mut app, &ctx, vec![], true);
+            viewport_frame(&mut app, &ctx, vec![], true);
             let layout = app.viewport.layout.as_ref().unwrap();
             let (content, view) = (layout.content, layout.viewport);
             let bar = crate::navigation_bar_view::measured(&app, &ctx, content);
@@ -21592,8 +21602,8 @@ mod tests {
             let pan = bar.slots.iter().find(|(slot, _)| slot.id == "pan").map(|(_, r)| r.center()).expect("the bar has Pan");
             let none = egui::Modifiers::default();
             let press = |pressed: bool| egui::Event::PointerButton { pos: pan, button: egui::PointerButton::Primary, pressed, modifiers: none };
-            hover_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pan), press(true)]);
-            hover_frame(&mut app, &ctx, vec![press(false)]);
+            viewport_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pan), press(true)], true);
+            viewport_frame(&mut app, &ctx, vec![press(false)], true);
             assert_eq!(app.viewport.nav, Some(NavMode::Pan), "touch {touch}: the tap pressed Pan");
         }
     }
