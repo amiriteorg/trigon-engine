@@ -1778,11 +1778,9 @@ where
             return Err(IoError::Invalid("DXF file output exceeds the drawing-byte limit".into()));
         }
         head.s.try_reserve_exact(o.s.len()).map_err(|_| IoError::Invalid("DXF file output allocation failed".into()))?;
-        head.s.push_str(&o.s);
-        Ok(head.s)
-    } else {
-        Ok(head.s + &o.s)
     }
+    head.s.push_str(&o.s);
+    Ok(head.s)
 }
 
 #[cfg(test)]
