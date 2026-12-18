@@ -14,9 +14,17 @@ use crate::ui_kit::{self, NavigationEdge, NavigationKind};
 use egui::{Rect, vec2};
 use solidcraft_theme::Tokens;
 
+fn display_preferences(app: &SolveApp) -> std::borrow::Cow<'_, navigation_bar::NavigationBar> {
+    let mut prefs = live_preferences(app);
+    if app.preferences.touch_layout {
+        prefs.to_mut().size = ui_kit::NavigationSize::Touch;
+    }
+    prefs
+}
+
 pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> BarLayout {
     let t = Tokens::get();
-    let prefs = live_preferences(app);
+    let prefs = display_preferences(app);
     let zoom = format!("{} %", crate::drawing_sheet_page::zoom_percent(app, ctx));
     let label_width = |slot: &Slot| {
         let label = if slot.id == SHEET_ZOOM { &zoom } else { slot_text(app, slot) };
@@ -195,8 +203,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let (slots, overflow) = live_views(app, root, &measured);
     let bar = Bar {
         rect: measured.rect,
-        // The touch layout's finger-sized buttons ([`live_preferences`]), as measured.
-        size: live_preferences(app).size,
+        size: display_preferences(app).size,
         edge: prefs.edge,
         idle: prefs.idle,
         active,

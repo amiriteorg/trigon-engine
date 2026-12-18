@@ -61,19 +61,12 @@ pub(crate) fn live_preferences(app: &SolveApp) -> std::borrow::Cow<'_, Navigatio
     let sheet_zoom = crate::drawing_workspace::active(app)
         && crate::drawing_sheet_page::active_sheet(app).is_some()
         && !prefs.slots.iter().any(|id| id == SHEET_ZOOM);
-    // The touch layout gives the bar finger-sized buttons, whatever size the preference holds.
-    let touch = app.preferences.touch_layout;
-    if !sheet_zoom && !touch {
+    if !sheet_zoom {
         return std::borrow::Cow::Borrowed(prefs);
     }
     let mut prefs = prefs.clone();
-    if sheet_zoom {
-        let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
-        prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
-    }
-    if touch {
-        prefs.size = crate::ui_kit::NavigationSize::Touch;
-    }
+    let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
+    prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
     std::borrow::Cow::Owned(prefs)
 }
 
