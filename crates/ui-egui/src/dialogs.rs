@@ -3330,6 +3330,11 @@ impl Dialog {
             }
         }
         inp.toggle(picked);
+        // A point pick may advance focus to Target Bodies. Read the input
+        // that received the pick while it is still the active one.
+        if let Kind::Primitive { cmd, at, .. } = &mut self.kind {
+            crate::primitive_placement::picked(s, cmd, at, &mut self.extra, inp.items.first());
+        }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
         // the panel's spacing option on, picks add up instead, as far as one measurement takes.
@@ -3355,10 +3360,6 @@ impl Dialog {
         self.error = None;
         self.sync_thread(s);
         self.sync_material(s);
-        if let Kind::Primitive { cmd, at, .. } = &mut self.kind {
-            let picked = self.inputs.get(self.active).and_then(|i| i.items.first());
-            crate::primitive_placement::picked(s, cmd, at, &mut self.extra, picked);
-        }
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
