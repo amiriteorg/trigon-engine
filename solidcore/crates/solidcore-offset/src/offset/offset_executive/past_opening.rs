@@ -24,8 +24,8 @@
 //! **How it is decided** (`passes_opening`), before anything is offset. Every open face
 //! lies on one plane P and no other face of the body does (one facing as the opening
 //! would be a second opening, one facing the other way an underside on P); the body
-//! reaches past P, and only in faces that pass through it (each face whose hull reaches
-//! beyond has a vertex on the body's side) or lie on the surface of one that does (the
+//! reaches past P. The two-sided cut requires faces passing through P (each hull reaching
+//! beyond has a vertex on the body's side) or sharing such a face's surface (the
 //! piece a seam splits off): no other face lies wholly beyond, where its inset could come
 //! back through P under the near side's cavity; E is concave, its hull points lie at one
 //! height over P within the tolerance, and no hull point of N1 is nearer P, so N1's
@@ -45,6 +45,14 @@
 //! where both reach P, their faces on it meet and go. The shell's difference takes the
 //! input as it is.
 //!
+//! **An inset wholly beyond P.** A cylinder parallel to P whose axis is at depth d,
+//! with r - wall < d < r, still has a closed cavity but no longer meets P. The cut
+//! at P leaves a cap on the near side which has no inset at all. In that case recover
+//! the base by cutting one wall inside P (past the cap) and extending the cut back
+//! to P. Accept the decomposition only if the base united with the original capped
+//! cylinders has empty symmetric difference with the input. Inset each solid on its
+//! own supports and unite the cavities, keeping disconnected components.
+//!
 //! **Where it declines** (`None`: the ordinary offset of the whole body runs, and says
 //! why a shell is refused). No event is proved; the cut leaves a side that is no solid or
 //! has no face on P; a side's inset is refused or leaves no cavity; or the united cavity
@@ -61,14 +69,19 @@ use super::clip::{cutter_beyond, edge_hull, face_hull, projection};
 use super::consumed::{plane, Plane};
 use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::{isolated, reach};
-use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+use crate::boolean::api_brep::{boolean, boolean_difference, boolean_intersection, boolean_union};
 use crate::error::Result;
+use crate::geom::a_object::BooleanOperation;
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
-use crate::offset::thin_features::TANGENT_DEG;
+use crate::offset::offset_faces::OffsetFacesExecutive;
+use crate::offset::thin_features::{boss_cylinder, TANGENT_DEG};
+use crate::primitive::api_primitives::create_cylinder_on;
 use crate::query::api_queries::face_normal_at_vertex;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edge;
@@ -271,11 +284,17 @@ fn inset_passes(
 /// measurement copy, made once the body is known to reach past the plane: reading an
 /// edge's sector and a vertex's normal may build UV points, which the ordinary offset
 /// must not inherit where the construction declines.
-fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Option<Plane>> {
+fn passes_opening(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Option<(Plane, Vec<CylindricalBoss>)>> {
     let Some(p) = opening_plane(k, b, open)? else {
         return Ok(None);
     };
-    if !reaches_past(k, b, open, p)? {
+    let bosses = separating_bosses(k, b, p, wall)?;
+    if bosses.is_empty() && !reaches_past(k, b, open, p)? {
         return Ok(None);
     }
     let mut probe = b.clone_standing_for_self_keeping_definitions()?;
@@ -290,7 +309,7 @@ fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Op
         if inset_passes(k, &mut probe, e, [a, c], p, wall)?
             || inset_passes(k, &mut probe, e, [c, a], p, wall)?
         {
-            return Ok(Some(p));
+            return Ok(Some((p, bosses)));
         }
     }
     Ok(None)
@@ -356,35 +375,172 @@ fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
     Ok(<[Side; 2]>::try_from(parts).ok())
 }
 
-/// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
-/// edge's inset passes the opening's plane: the source cut there, each side's cavity
-/// made on its own and the two united, registered with `caller` as the offset's result
-/// (module docs). `None` where it declines; `source` is then as it came.
-///
-/// # Errors
-///
-/// A cancellation, or an unported step, of any call made; those of the attribute
-/// stores.
-pub(super) fn cavity(
+/// A cylinder running along the opening plane, bounded by two normal caps.
+struct CylindricalBoss {
+    frame: Axis2Placement,
+    radius: f64,
+    length: f64,
+}
+
+impl CylindricalBoss {
+    fn solid(&self, k: &mut Kernel, wall: f64) -> Result<Brep> {
+        let mut frame = self.frame;
+        frame.set_origin(frame.origin() + frame.z_axis() * wall);
+        create_cylinder_on(k, &frame, self.radius - wall, self.length - 2.0 * wall)
+    }
+}
+
+/// Candidate protrusions for the decomposition. A rib centred on P can also
+/// project beyond it, but only a detached inset calls for a different cut.
+/// The cap planes, not the untrimmed surface domain, give the axial extent.
+fn separating_bosses(k: &Kernel, b: &Brep, p: Plane, wall: f64) -> Result<Vec<CylindricalBoss>> {
+    let tol = b.tolerance();
+    let mut found: Vec<CylindricalBoss> = Vec::new();
+    let mut detached = false;
+    for f in bp1::faces(b, None)? {
+        k.check_cancelled(OP)?;
+        let Some((origin, axis, radius)) = boss_cylinder(k, b, f)? else {
+            continue;
+        };
+        if axis.dot(p.normal).abs() > gamma(64) || radius <= wall + tol {
+            continue;
+        }
+        let (mut lower, mut upper) = (None, None);
+        for edge in face4::edges(b, f, None, false, None)? {
+            for g in edge::faces(b, edge, None)? {
+                let Some(cap) = plane(b, g)? else { continue };
+                if cap.normal.cross(axis).length() > gamma(64) {
+                    continue;
+                }
+                let position = (cap.origin - origin).dot(axis);
+                if cap.normal.dot(axis) > 0.0 {
+                    upper = Some(position);
+                } else {
+                    lower = Some(position);
+                }
+            }
+        }
+        let (Some(a), Some(z)) = (lower, upper) else {
+            continue;
+        };
+        let length = z - a;
+        if length <= 2.0 * wall + tol {
+            continue;
+        }
+        // Bound depth along the entire trimmed axis, including any drift
+        // from the rounding of nominally parallel directions.
+        let base = origin + axis * a;
+        let (low, high) = projection(base, p.origin, p.normal);
+        let (end_low, end_high) = projection(origin + axis * z, p.origin, p.normal);
+        let (lo, hi) = (low.min(end_low), high.max(end_high));
+        let apart = lo > radius - wall + tol && hi < radius - tol;
+        if !(apart || (lo >= -tol && hi <= tol)) {
+            continue;
+        }
+        // A seam can split one side into two faces with the same caps.
+        if found.iter().any(|c| {
+            (c.frame.origin() - base).length() <= tol
+                && (c.radius - radius).abs() <= tol
+                && c.frame.z_axis().dot(axis) > 0.0
+                && c.frame.z_axis().cross(axis).length() <= gamma(64)
+                && (c.length - length).abs() <= tol
+        }) {
+            continue;
+        }
+        let Some(SurfaceKind::Cone(c)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let mut frame = *c.rev().position();
+        frame.set_origin(base);
+        found.push(CylindricalBoss {
+            frame,
+            radius,
+            length,
+        });
+        detached |= apart;
+    }
+    if !detached {
+        found.clear();
+    }
+    Ok(found)
+}
+
+/// Recover the base and verify the split before offsetting. Other features
+/// in the cut strip may prevent the adjacent faces from continuing to P or
+/// change their trims. In either case the proposed split must be declined.
+fn separated(
     k: &mut Kernel,
-    source: &Brep,
-    open: &[FaceId],
+    b: &Brep,
+    p: Plane,
     options: ShellOptions,
-    caller: &mut OffsetNotifications<'_>,
+    bosses: &[CylindricalBoss],
 ) -> Result<Option<Brep>> {
     let wall = -options.offset.distance;
-    // a query the decision cannot answer declines it, as a refused step below does
-    let decided = match passes_opening(k, source, open, wall) {
-        Ok(decided) => decided,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => None,
+    let cut = Plane {
+        origin: p.origin - p.normal * wall,
+        ..p
     };
-    let Some(p) = decided else {
+    let Some(cutter) = cutter_beyond(k, b, cut)? else {
         return Ok(None);
     };
+    let whole = b.clone_standing_for_self_keeping_definitions()?;
+    let mut part = boolean_difference(k, whole, cutter)?;
+    part.refresh_cached_topology();
+    if !is_manifold_solid(&part)? {
+        return Ok(None);
+    }
+    let opening = |k: &Kernel, part: &Brep, at: Plane| -> Result<Vec<FaceId>> {
+        let mut open = Vec::new();
+        for f in bp1::faces(part, None)? {
+            k.check_cancelled(OP)?;
+            if on_plane(part, f, at, part.tolerance())? == Some(true) {
+                open.push(f);
+            }
+        }
+        Ok(open)
+    };
+    let open = opening(k, &part, cut)?;
+    if open.is_empty() {
+        return Ok(None);
+    }
+    OffsetFacesExecutive::new().offset_faces(k, &mut part, &open, wall)?;
+    let open = opening(k, &part, p)?;
+    if open.is_empty() || !is_manifold_solid(&part)? {
+        return Ok(None);
+    }
+    // Check both containment directions, including the hidden parts of the
+    // cylinders. Comparing volumes alone would miss compensating changes.
+    let mut rebuilt = part.clone_standing_for_self_keeping_definitions()?;
+    for c in bosses {
+        k.check_cancelled(OP)?;
+        let cylinder = c.solid(k, 0.0)?;
+        rebuilt = boolean_union(k, rebuilt, cylinder)?;
+    }
+    let source = b.clone_standing_for_self_keeping_definitions()?;
+    let check = boolean(k, source, rebuilt, BooleanOperation::ExclusiveOr)?;
+    if bp1::num_faces(&check.result) != 0 {
+        return Ok(None);
+    }
+    let mut cavity = isolated::private_cavity(k, &mut part, options, &open)?;
+    for c in bosses {
+        k.check_cancelled(OP)?;
+        let inset = c.solid(k, wall)?;
+        cavity = boolean_union(k, cavity, inset)?;
+    }
+    Ok(Some(cavity))
+}
+
+/// Offset the two sides at P when their cavities still meet there.
+fn inset_sides(
+    k: &mut Kernel,
+    source: &Brep,
+    p: Plane,
+    options: ShellOptions,
+) -> Result<Option<Brep>> {
     let Some(parts) = sides(k, source, p)? else {
         return Ok(None);
     };
+    let mut united = None;
     let declined = |r: Result<Brep>| -> Result<Option<Brep>> {
         match r {
             Ok(made) => Ok(Some(made)),
@@ -392,7 +548,6 @@ pub(super) fn cavity(
             Err(_) => Ok(None),
         }
     };
-    let mut united: Option<Brep> = None;
     for Side {
         mut part,
         open: kept,
@@ -421,6 +576,46 @@ pub(super) fn cavity(
             }
         };
     }
+    Ok(united)
+}
+
+/// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
+/// edge's inset passes the opening's plane: the source cut there, each side's cavity
+/// made on its own and the two united, registered with `caller` as the offset's result
+/// (module docs). `None` where it declines; `source` is then as it came.
+///
+/// # Errors
+///
+/// A cancellation, or an unported step, of any call made; those of the attribute
+/// stores.
+pub(super) fn cavity(
+    k: &mut Kernel,
+    source: &Brep,
+    open: &[FaceId],
+    options: ShellOptions,
+    caller: &mut OffsetNotifications<'_>,
+) -> Result<Option<Brep>> {
+    let wall = -options.offset.distance;
+    // a query the decision cannot answer declines it, as a refused step below does
+    let decided = match passes_opening(k, source, open, wall) {
+        Ok(decided) => decided,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => None,
+    };
+    let Some((p, bosses)) = decided else {
+        return Ok(None);
+    };
+    let united = if bosses.is_empty() {
+        inset_sides(k, source, p, options)?
+    } else {
+        match as_it_came(k, |k| {
+            privately(k, |k| separated(k, source, p, options, &bosses))
+        }) {
+            Ok(made) => made,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    };
     let Some(mut united) = united else {
         return Ok(None);
     };

@@ -13881,3 +13881,77 @@ fn crossed_cylinders_shell_past_the_wall_where_their_edge_dips_below_the_open_fa
         assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "wall {t}");
     }
 }
+
+/// At a wall of 1.5 the joined cylinder's inset radius is 2.25, less than
+/// its axis's depth of 2.5 below the opening. Its cavity is a separate void.
+#[test]
+fn separated_cylindrical_cavity_beyond_the_open_face() {
+    all_fixes();
+    let (body, o, bottom) = crossed_cut_and_join_cylinders();
+    let t = 1.5;
+    let expected = volume(&body) - volume(&crossed_cylinders_cavity(t));
+    shell(&body, &o, &[bottom], -t).unwrap();
+    let report = body.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(rel(volume(&body), expected) < 1e-9);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 2);
+}
+
+/// The full fuzz_seed_158_shell. The 0.5 chamfer closes at 0.5 / (2 - sqrt(2)),
+/// before the requested wall. The other rib adds the lower half of a cylinder
+/// of radius 2.5 - 1.5 = 1 and length 25 - 2 × 1.5 = 22 to the cavity.
+#[test]
+fn separated_cylindrical_cavity_with_rib_and_chamfer() {
+    all_fixes();
+    let b = make_box([0.0; 3], [27.5, 57.5, 10.0]).unwrap();
+    blend(
+        &b,
+        Blend::Chamfer,
+        &[edge_at(&b, [27.5, 0.0, 5.0])],
+        &[0.5],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let boolean = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+    let b = boolean(
+        b,
+        lying_cylinder([10.0, 0.0, 0.0], 2.5, 25.0, true),
+        crate::BooleanOp::Union,
+    );
+    let b = boolean(
+        b,
+        lying_cylinder([22.5, 57.5, 2.5], 2.5, 7.5, true),
+        crate::BooleanOp::Subtract,
+    );
+    let z = -2.500000000000001;
+    let b = boolean(
+        b,
+        lying_cylinder([25.0, 0.0, z], 5.0, 17.5, false),
+        crate::BooleanOp::Subtract,
+    );
+    let b = boolean(
+        b,
+        make_box([12.5, 25.0, 0.0], [7.5, 22.5, 25.0]).unwrap(),
+        crate::BooleanOp::Union,
+    );
+    let b = boolean(
+        b,
+        lying_cylinder([27.5, 0.0, z], 3.75, 17.5, true),
+        crate::BooleanOp::Union,
+    );
+    let o = order(&b);
+    let bottom = face(&b, &o, |bx| {
+        bx.min().z.abs() < 1e-9 && bx.max().z.abs() < 1e-9
+    });
+    let expected = volume(&b) - volume(&crossed_cylinders_cavity(1.5)) - 11.0 * PI;
+    shell(&b, &o, &[bottom], -1.5).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(
+        rel(volume(&b), expected) < 1e-9,
+        "{} against {expected}",
+        volume(&b)
+    );
+    assert_eq!(b.to_record().unwrap().0.shells.len(), 2);
+}
