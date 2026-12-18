@@ -1,0 +1,1 @@
+make: capped lofts between sections with equal segments on a common line retain both cap edges and omit the zero-area wall (T-156)

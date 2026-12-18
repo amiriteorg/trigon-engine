@@ -300,7 +300,7 @@ pub trait PrimitiveAccess: SweepAccess {
 /// Run `body` on `brep` with the face-construction environment of
 /// `SmBrep::Create*Face*`: the caller's face identities and notification records,
 /// with fresh topology marks.
-fn with_face_env<A: SweepAccess + ?Sized, T>(
+pub(super) fn with_face_env<A: SweepAccess + ?Sized, T>(
     access: &mut A,
     brep: BrepId,
     body: impl FnOnce(&mut Kernel, &mut Brep, &mut FaceBuildEnv<'_, '_>) -> Result<T>,

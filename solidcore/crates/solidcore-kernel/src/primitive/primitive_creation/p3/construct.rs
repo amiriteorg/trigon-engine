@@ -848,7 +848,28 @@ impl PrimitiveCreation {
         ends: [SkinEnd; 2],
         matched: bool,
         new_faces: &mut Vec<FaceId>,
+        trace: Option<&mut SkinTrace>,
+    ) -> Result<()> {
+        self.skin_walls(
+            a, brep, faces, profiles, approx_tol, degree, ends, matched, new_faces, trace,
+            &mut Some,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // traced skin arguments and the split patch handler
+    pub(crate) fn skin_walls(
+        &mut self,
+        a: &mut impl PrimitiveAccess,
+        brep: BrepId,
+        faces: &[FaceRef],
+        profiles: &[BSplineCurve],
+        approx_tol: f64,
+        degree: usize,
+        ends: [SkinEnd; 2],
+        matched: bool,
+        new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
+        wall: &mut dyn FnMut(Surface) -> Option<Surface>,
     ) -> Result<()> {
         self.init_entity_maps();
         new_faces.clear();
@@ -1177,17 +1198,22 @@ impl PrimitiveCreation {
             }
         }
         let mut traced: Vec<(FaceId, Vec<usize>)> = Vec::new();
-        let mut made = Vec::new();
         for (layer, (surface, maps)) in surfaces.into_iter().enumerate() {
             // (the trace: the surface's knots across the sections, V)
             let surface_knots = trace
                 .is_some()
                 .then(|| surface.knots(SurfParamType::V, None).map(|(k, _)| k));
-            let surface = Surface::from(surface);
-            // (a B-spline surface just made: never lazy)
-            let domain = surface.natural_uv_domain_if_built();
-            // fork c8f6a31 (WR-662): SER(CreateFacesFromSurface(..)).
-            a.surface_faces(brep, surface, domain, &mut made)?;
+            let made = super::access::with_face_env(a, brep, |k, model, env| {
+                use crate::geom::geom_utility::p2::ContinuityType;
+                crate::topology::brep::p8::faces_from_patches(
+                    k,
+                    model,
+                    Surface::from(surface),
+                    ContinuityType::G1,
+                    env,
+                    wall,
+                )
+            })?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans

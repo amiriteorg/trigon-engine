@@ -2724,9 +2724,8 @@ fn a_loft_to_a_point_with_a_tangent_tip_is_a_dome() {
 /// - from -1 to 10: 315; from 1 to 10: 285 (one end shared: ten edges, seven vertices);
 /// - from 1 to 9: 270 (no end shared: eleven edges, eight vertices).
 ///
-/// Two segments on the line of the same length (from -1 to 9, or the same edge) make a wall that
-/// the skin refuses as it builds it ("surface degenerates to a curve"), before the walls on the
-/// line are left out; that refusal is not this test's.
+/// Equal lengths give the same triangular cross-sectional area times 10, even
+/// when one end is shifted by a millimetre. A shared edge needs no splits.
 ///
 /// Joined to the block it was lofted from (x from the smaller of `from` and 0 to 10, y in
 /// [0, 6], z in [0, 10]), whose top and back faces carry the two sections, the loft lies inside
@@ -2753,7 +2752,19 @@ fn a_loft_between_sections_that_share_a_line_has_no_wall_on_it() {
         assert!(report.is_valid(), "{case}: {}", report.text);
         assert!(rel(b.volume(1e-8).unwrap(), volume) < 1e-9, "{case}");
     };
+    // Two 20 by 10 rectangles turning about their shared edge by 45 degrees.
+    let rise = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let section = |y, z| polygon(&[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, y, z], [0.0, y, z]]);
+    let wedge = loft(&[section(10.0, 0.0), section(rise, rise)], 1, true).unwrap();
+    well_made(
+        &wedge,
+        "45 degree wedge",
+        [5, 9, 6],
+        20.0 * 0.5 * 10.0 * rise,
+    );
     for (from, to, volume, counts) in [
+        (0.0, 10.0, 300.0, [5, 9, 6]),
+        (-1.0, 9.0, 300.0, [5, 11, 8]),
         (-1.0, 10.0, 315.0, [5, 10, 7]),
         (1.0, 10.0, 285.0, [5, 10, 7]),
         (1.0, 9.0, 270.0, [5, 11, 8]),

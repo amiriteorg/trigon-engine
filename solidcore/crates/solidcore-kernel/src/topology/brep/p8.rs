@@ -418,6 +418,19 @@ pub fn create_faces_from_surface(
 ) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
     let surface = surface.ok_or_else(|| failure(TopologyFailure::NoSurfaceGiven))?;
+    faces_from_patches(k, b, surface, continuity, fenv, &mut Some)
+}
+
+/// Let a capped skin retain a collapsed patch for its end curves before
+/// face construction. Ordinary surfaces keep every patch.
+pub(crate) fn faces_from_patches(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Surface,
+    continuity: ContinuityType,
+    fenv: &mut FaceBuildEnv<'_, '_>,
+    wall: &mut dyn FnMut(Surface) -> Option<Surface>,
+) -> Result<Vec<FaceId>> {
     let mut new_faces = Vec::new();
 
     with_editing(b, |b| {
@@ -464,7 +477,10 @@ pub fn create_faces_from_surface(
         // A pole can be internal to an otherwise G1 patch. Keep that collapsed
         // rail on a face boundary, even when the profile's seam is elsewhere.
         for srf in sub_patches {
-            for part in split_pole_lines(k, srf, b.tolerance())? {
+            for part in split_pole_lines(k, srf, b.tolerance())?
+                .into_iter()
+                .filter_map(&mut *wall)
+            {
                 let dom = part.natural_uv_domain_with_nurb(k)?;
                 let region = b.infinite_region();
                 let made =
