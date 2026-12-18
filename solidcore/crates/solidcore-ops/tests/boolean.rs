@@ -13608,3 +13608,42 @@ fn issue_31833_crossing_cylinders_far_from_origin_seam_test_36() {
         failures.join("\n")
     );
 }
+
+/// Two hollow strips cross on the end walls of their frames. Near each inner
+/// saddle the trace stepped across the reversal of the normal cross product
+/// in about 67 nm. Its false S bend failed the curvature check in space and
+/// on both faces. Keep the record round trip used between features.
+#[test]
+fn hollow_vane_crossing() {
+    all_fixes();
+    let (a, _) = solidcore_ops::sweep::loft_sheet(
+        &[
+            vec![Curve::Line {
+                start: [20., 0., 0.],
+                end: [-20., 0., 0.],
+            }],
+            vec![Curve::Line {
+                start: [0., 20., 50.],
+                end: [0., -20., 50.],
+            }],
+        ],
+        1,
+    )
+    .unwrap();
+    solidcore_ops::offset::thicken(&a, 3., true).unwrap();
+    let b = a.copy().unwrap();
+    b.transform(&solidcore_ops::affine::rotation([0., 0., 25.], [0., 0., 1.], PI / 2.).unwrap())
+        .unwrap();
+    let shell = |body: Body| {
+        let (record, _) = body.to_record().unwrap();
+        let (vane, order) = Body::from_record(&record, true).unwrap();
+        // Open the two broad faces of the thickened sheet.
+        solidcore_ops::offset::shell_with(&vane, &order, &[0, 5], -3., Contract::Closed).unwrap();
+        vane
+    };
+    let (a, b) = (shell(a), shell(b));
+    let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    assert!(u.is_manifold_solid().unwrap());
+    let report = u.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}

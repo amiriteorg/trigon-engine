@@ -163,6 +163,158 @@ fn piece_deviation(parent: &Curve, piece: &Curve, deviation: f64, moved: f64) ->
     }
 }
 
+/// A cubic trace is a chain of Hermite steps. On a short step across a
+/// reversal of the normal cross product, the two nearly parallel surfaces
+/// barely constrain the stations laterally. The two end tangents can agree
+/// while the chord cuts across both, making a false S bend. Remove the
+/// transverse part of the chord relative to the mean derivative, sharing
+/// the correction equally between the stations within the trace budget.
+/// This is the transverse part of the cubic's third difference: a quadratic
+/// already has its chord parallel to the mean derivative.
+fn crossing_step(c: &Curve, t: f64, reach: f64, tol: f64) -> Option<(usize, Vec3)> {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return None;
+    };
+    let n = b.nurb.as_ref()?;
+    let knots = n.knots();
+    let j = knots.partition_point(|&u| u <= t).checked_sub(1)?;
+    let first = j.checked_sub(4)?;
+    let &[prev, a0, a1, a2, b0, b1, b2, next] = knots.get(j.checked_sub(3)?..=j.checked_add(4)?)?
+    else {
+        return None;
+    };
+    if n.degree() != 3
+        || !(prev < a0
+            && a0 == a1
+            && a1 == a2
+            && a2 < t
+            && t < b0
+            && b0 == b1
+            && b1 == b2
+            && b2 < next)
+    {
+        return None;
+    }
+    let [_, a, b, c, d, _] = n.cpts().get(first..first.checked_add(6)?)? else {
+        return None;
+    };
+    let p = |q: &crate::nurbs::math::CPoint| Vec3::new(q.x, q.y, q.z);
+    let (a, b, c, d) = (p(a), p(b), p(c), p(d));
+    let chord = d - a;
+    let (left, right) = (b - a, d - c);
+    if chord.length() > reach
+        || left.dot(right) <= 0.0
+        || left.dot(chord) <= 0.0
+        || right.dot(chord) <= 0.0
+    {
+        return None;
+    }
+    let (_, along) = (left + right).length_and_unit()?;
+    let side = chord - along * along.dot(chord);
+    let (len, dir) = side.length_and_unit()?;
+    Some((first, dir * (0.5 * len).min(tol)))
+}
+
+/// Translate each station and both its tangent controls together: the
+/// derivatives on both sides stay fixed. The same convex-hull bound as
+/// `move_end` applies to the whole curve, including the neighbouring steps.
+fn shift_stations(c: &mut Curve, first: usize, shift: Vec3, dims: usize) -> Option<f64> {
+    let CurveKind::BSpline(b) = c.kind() else {
+        return None;
+    };
+    let n = b.nurb.as_ref()?;
+    if n.degree() != 3 || n.cpts().iter().any(|q| q.w != NOW) {
+        return None;
+    }
+    let points = n.cpts().get(first..first.checked_add(6)?)?.to_vec();
+    let mut bound = 0.0_f64;
+    for (i, p) in points.iter().enumerate() {
+        let d = if i < 3 { shift } else { -shift };
+        bound = bound.max(put_control_point(
+            c,
+            first + i,
+            1.0,
+            [p.x + d.x, p.y + d.y, p.z + d.z],
+            dims,
+        )?);
+    }
+    Some(bound)
+}
+
+/// At the minimum angle between the surfaces, the normal cross product
+/// reverses on a trace passing through a saddle. Both tangents can then
+/// point along the same branch even though the marcher's station errors
+/// put its ends on opposite sides of the branch. Keep each point paired
+/// with its parameters by dropping the station shift into both UV planes.
+#[allow(clippy::too_many_arguments)]
+fn fair_step(
+    k: &Kernel,
+    tracer: &TangentTracer<'_>,
+    t: f64,
+    reach: f64,
+    tol: f64,
+    curves: [&mut Curve; 3],
+    domains: [Extent2d; 2],
+    deviation: &mut f64,
+) -> Result<()> {
+    let [c3, u, v] = curves;
+    let Some((first, shift)) = crossing_step(c3, t, reach, tol) else {
+        return Ok(());
+    };
+    let [CurveKind::BSpline(a), CurveKind::BSpline(b), CurveKind::BSpline(c)] =
+        [c3.kind(), u.kind(), v.kind()]
+    else {
+        return Ok(());
+    };
+    let (Some(a), Some(b), Some(c)) = (&a.nurb, &b.nurb, &c.nurb) else {
+        return Ok(());
+    };
+    if a.knots() != b.knots() || a.knots() != c.knots() {
+        return Ok(());
+    }
+    let tangent = |i: usize| -> Result<Option<Vec3>> {
+        let (Some(p), Some(q)) = (b.cpts().get(i), c.cpts().get(i)) else {
+            return Ok(None);
+        };
+        let (Some(e), Some(f)) = (tracer.eval(k, 0, p.x, p.y)?, tracer.eval(k, 1, q.x, q.y)?)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(e.n.cross(f.n)))
+    };
+    let (Some(left), Some(right)) = (tangent(first + 1)?, tangent(first + 4)?) else {
+        return Ok(());
+    };
+    if left.dot(right) >= 0.0 {
+        return Ok(());
+    }
+    let (p, q) = (u.evaluate_point(k, t)?, v.evaluate_point(k, t)?);
+    let Some([du, dv, ds, dt]) = tracer.drop_dir(k, &[p.x, p.y, q.x, q.y], shift)? else {
+        return Ok(());
+    };
+    let mut xyz = c3.clone_for_evaluation()?;
+    let mut uv1 = u.clone_for_evaluation()?;
+    let mut uv2 = v.clone_for_evaluation()?;
+    let Some(bound) = shift_stations(&mut xyz, first, shift, 3) else {
+        return Ok(());
+    };
+    if shift_stations(&mut uv1, first, Vec3::new(du, dv, 0.0), 2).is_none()
+        || shift_stations(&mut uv2, first, Vec3::new(ds, dt, 0.0), 2).is_none()
+        || !uv_curve_in_domain(k, &uv1, &domains[0])?
+        || !uv_curve_in_domain(k, &uv2, &domains[1])?
+    {
+        return Ok(());
+    }
+    let grown = (Ivl::from(*deviation) + Ivl::from(bound)).hi;
+    if grown.is_finite() {
+        *c3 = xyz;
+        *u = uv1;
+        *v = uv2;
+        *deviation = grown;
+    }
+    Ok(())
+}
+
 /// Not the fork's (#19957): the singular point the curve passes at `t`, where the two
 /// surfaces meet with parallel normals (`S1 = S2`, `n1 = ±n2`), solved by `tracer` from
 /// the curve's UV points there; `None` when the solve finds no such contact within the
@@ -962,6 +1114,7 @@ pub(crate) fn split_curves_at_singular_points(
         let end = c3.evaluate_point(k, at(&ts, ts.len() - 1)?)?;
 
         let mut splits = Vec::new();
+        let mut crossings = Vec::new();
         let mut last_split_index = 0; // sample index of the previous split (or the curve start)
         for kk in 1..ss.len().saturating_sub(1) {
             let (s_prev, s_k, s_next) = (at(&ss, kk - 1)?, at(&ss, kk)?, at(&ss, kk + 1)?);
@@ -1019,6 +1172,7 @@ pub(crate) fn split_curves_at_singular_points(
                 let Some(node) =
                     singular_point(k, &mut tracer, srf1, srf2, uv1, uv2, t_star, reach)?
                 else {
+                    crossings.push(t_star);
                     continue;
                 };
                 splits.push((t_star, node));
@@ -1029,6 +1183,16 @@ pub(crate) fn split_curves_at_singular_points(
         // split from the last parameter down: the curve keeps the leading part, each new
         // curve is a tail
         if splits.is_empty() {
+            if let (Some(c3), Some(u), Some(v), Some(dev)) = (
+                curves_3d.get_mut(ii),
+                uv1_curves.get_mut(ii),
+                uv2_curves.get_mut(ii),
+                deviations.get_mut(ii),
+            ) {
+                for t in crossings {
+                    fair_step(k, &tracer, t, reach, tol_3d, [c3, u, v], uv_domains, dev)?;
+                }
+            }
             continue;
         }
         // the parents stay as they are, for the pieces' deviations and to be put back; the
