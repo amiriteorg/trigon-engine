@@ -4994,6 +4994,32 @@ fn rod_doubled_edge_names_the_face_of_its_folded_rim() {
     assert!(super::named_face(why).is_some(), "{why}");
 }
 
+#[test]
+fn folded_rim_requires_both_bad_arcs_and_unambiguous_faces() {
+    let ex = p21::parse(include_str!("../tests/fixtures/rod_doubled_edge.step")).unwrap();
+    let context = units::context(&ex, 9);
+    let mut reader = Reader::new(&ex, context.units);
+    let mut budget = MAX_FILE_FACES;
+    let partners = EdgePartners::new();
+    let mut b = Builder::new(&ex, &mut reader, tolerance(&context), &mut budget, None, &partners);
+    b.shell(1736, &HashSet::new()).unwrap();
+    let extra = b.asm.faces.iter().find(|f| f.origin == 1192).unwrap().clone();
+    b.asm.faces.push(extra);
+    assert_eq!(rebuild_folded_rims(&mut b.asm), 0);
+    b.asm.faces.pop();
+    let id = b.edge_ids[&1174].0 as usize;
+    let original = b.asm.edges[id].clone();
+    // A spline off the patch but monotone along the chord is not a folded arc.
+    let [v, w] = original.vertices;
+    let (a, z) = (b.asm.point(v).unwrap(), b.asm.point(w).unwrap());
+    b.asm.edges[id].curve = BCurve::Spline { knots: vec![0., 0., 0., 1., 1., 1.], points: vec![a, [120., -23., 62.7], z] };
+    b.asm.edges[id].interval = [0., 1.];
+    assert_eq!(rebuild_folded_rims(&mut b.asm), 0);
+    b.asm.edges[id] = original;
+    assert_eq!(rebuild_folded_rims(&mut b.asm), 2);
+    assert_eq!(rebuild_folded_rims(&mut b.asm), 0);
+}
+
 /// A sliver face's parameter box is `OPEN_DOMAIN_SPAN` across even against a bound of its
 /// surface's natural range, and pcurves wholly outside that range stay an empty box (#12757).
 #[test]

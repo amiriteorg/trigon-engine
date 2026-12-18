@@ -152,6 +152,8 @@ const NO_READ_BACK: &[&str] = &[];
 /// 9 control points where it had 11 with a first span of 8.5e-8 mm whose control points coincided.
 /// Topology, every entity before that face and the volume (1722.084692653) are unchanged; the
 /// file and its export now read without SMLib's checks #36 and #15 failing ("needs repair").
+/// Both rod_doubled_edge paths now export the closed cross-bored rod after tracing
+/// the two folded arcs. Its seven faces enclose 74,900.62086234 mm³ on readback.
 /// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
 /// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
 /// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
@@ -162,7 +164,6 @@ const NO_READ_BACK: &[&str] = &[];
 #[rustfmt::skip]
 const DIGESTS_MACOS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f4e545e6df232736"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "ef5f1b70be16e528"),
     ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "4bcaf00c71d3beca"),
     ("tests/kernel-cases/import/258-cone-to-point/input.step", "e9765615a698856d"),
     ("tests/kernel-cases/import/4005-cylinder-written-as-near-zero-cone/input.step", "ace0f6500312d1e1"),
@@ -172,7 +173,6 @@ const DIGESTS_MACOS: &[(&str, &str)] = &[
     ("tests/step-conformance/torus_ring_nurbs.step", "da19bc4c96521d68"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "31fdfe6a34c0efbc"),
     ("tests/step-regressions/hole_round_revolved.step", "1749e03c3c2f194a"),
-    ("tests/step-regressions/rod_doubled_edge.step", "ef5f1b70be16e528"),
     ("(assembly)", "4256f9f7676566de"),
 ];
 
@@ -199,7 +199,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "f69c2c4bb066ee1f"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "299a413ead9e56dc"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0cb877702d6d2640"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "2dc60108a9199d81"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "0fb262fabb3e8b02"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
@@ -255,7 +255,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "f05af8eafaea1448"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "9a0a7306662bdff7"),
-    ("tests/step-regressions/rod_doubled_edge.step", "2dc60108a9199d81"),
+    ("tests/step-regressions/rod_doubled_edge.step", "0fb262fabb3e8b02"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "a0003d8feb3cfb6e"),
     ("tests/step-regressions/stepped_block_lens.step", "04c9ae5be0257814"),
     ("tests/step-regressions/stepped_block_plain.step", "1c2cdf7982d5694f"),
@@ -347,6 +347,20 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
         return Some("87df449c1ae0a37d".to_string());
     }
     Some(digest(&bytes))
+}
+
+/// Exercise the repaired rim even on runs that omit the full export corpus.
+#[test]
+fn the_rebuilt_rod_keeps_its_export_and_reads_back_whole() {
+    let name = "tests/step-regressions/rod_doubled_edge.step";
+    let import = step_import(include_str!("../../../tests/step-regressions/rod_doubled_edge.step")).unwrap();
+    let [rod] = import.bodies.as_slice() else { panic!("{:?}", import.warnings) };
+    let body = ExportBody { name: rod.name.clone(), body: &rod.body, color: rod.color };
+    let header = StepHeader { file_name: "rod_doubled_edge.step".into(), ..Default::default() };
+    let text = step_export_bodies(&[body], &header).unwrap();
+    let expected = with_macos_digests(DIGESTS.iter().map(|(n, d)| ((*n).to_string(), (*d).to_string())).collect());
+    assert_eq!(digest(&text), expected.iter().find(|(n, _)| n == name).unwrap().1);
+    round_trip(name, &measures(&import.bodies), &text).unwrap();
 }
 
 #[test]
