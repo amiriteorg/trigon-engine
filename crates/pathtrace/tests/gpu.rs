@@ -160,8 +160,10 @@ fn white_furnace_converges_to_the_environment_radiance() {
 fn centre_of_a_sphere_shows_the_cpu_directional_albedo() {
     let Some(gpu) = gpu() else { return };
     let env = Environment::constant([1.0; 3]).unwrap();
-    for (base, metallic, roughness) in [(0.8f32, 0.0f32, 0.5f32), (0.9, 1.0, 0.3), (0.6, 0.5, 0.8)] {
-        let m = Material { base_color: [base; 3], opacity: 1.0, metallic, roughness, ior: 1.5, lambertian: false };
+    for (base, metallic, roughness, ior) in
+        [(0.8, 0.0, 0.5, 1.5), (0.9, 1.0, 0.3, 1.5), (0.6, 0.5, 0.8, 1.5), (0.6, 0.5, 0.8, 1.0), (1.0, 0.0, 1.0, 1.0)]
+    {
+        let m = Material { base_color: [base; 3], opacity: 1.0, metallic, roughness, ior, lambertian: false };
         let scene = flat(&[sphere(Vec3::ZERO, 10.0, 64, 128)], m);
         let settings = Settings { camera: ortho(StandardView::Front, 30.0), width: 33, height: 33, max_bounces: 4, ..Default::default() };
         let px = render(&gpu, &scene, &env, settings, 2048);

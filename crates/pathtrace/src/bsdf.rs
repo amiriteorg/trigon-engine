@@ -61,7 +61,10 @@ impl Bsdf {
 
     fn fresnel(&self, cos: f64) -> Vec3 {
         let k = (1.0 - cos.clamp(0.0, 1.0)).det_powi(5);
-        self.f0 + (Vec3::new(1.0, 1.0, 1.0) - self.f0) * k
+        // An index-matched dielectric contributes nothing to F0 or grazing
+        // reflectance. Only the metal fraction remains, as in OpaqueSurface.
+        let grazing = if self.f0 == self.base * self.metallic { self.metallic } else { 1.0 };
+        self.f0 + (Vec3::new(grazing, grazing, grazing) - self.f0) * k
     }
 
     fn d(&self, nh: f64) -> f64 {
@@ -191,7 +194,7 @@ mod tests {
         Vec3::new(theta.det_sin() * phi.det_cos(), theta.det_sin() * phi.det_sin(), theta.det_cos())
     }
 
-    const CASES: [(f32, f32, f32, f32); 8] = [
+    const CASES: [(f32, f32, f32, f32); 9] = [
         (1.0, 0.0, 1.0, 1.5),
         (0.8, 0.0, 0.5, 1.5),
         (0.8, 0.0, 0.2, 3.0),
@@ -200,6 +203,7 @@ mod tests {
         (0.5, 0.5, 0.5, 1.5),
         (0.3, 0.0, 0.045, 1.5),
         (1.0, 0.0, 1.0, 1.0),
+        (0.6, 0.5, 0.8, 1.0),
     ];
 
     #[test]
