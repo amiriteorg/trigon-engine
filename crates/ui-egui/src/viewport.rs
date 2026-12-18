@@ -21653,7 +21653,7 @@ mod tests {
             }
             assert!((screen(&app, anchor) - fingers).length() < 0.5, "the point between the fingers stays under them");
             let now = screen(&app, other) - fingers;
-            let turned = now.y.atan2(now.x) - was.y.atan2(was.x);
+            let turned = now.y.det_atan2(now.x) - was.y.det_atan2(was.x);
             assert!(
                 (turned - 0.3).abs() < 0.01,
                 "the model turns with the fingers (zoomed {zoomed}, on geometry {on_geometry}, upside down {upside_down}): {turned}"
