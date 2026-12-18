@@ -52,7 +52,7 @@ fn sweep(brand: Brand, language: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut h = Harness::new();
     let mut session = Session::default();
     session.run_script(&solidcraft_engine::sample::script()).unwrap();
-    h.app = Box::new(SolveApp::new(session, Services::default()).with_brand(brand));
+    *h.app = SolveApp::new(session, Services::default()).with_brand(brand);
     h.app.preferences.language = language.into();
     let mut seen = BTreeMap::new();
     h.app.home.open = true;
