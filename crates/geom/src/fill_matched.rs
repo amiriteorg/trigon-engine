@@ -22,8 +22,8 @@
 //!     (its curvature vector `bend` against `N`).
 //!
 //!   Each row is weighed to a length on the grid's scale (the G1 rows times a cell, the G2 rows
-//!   times a cell squared), and the heights minimise their squared misfit plus a small multiple
-//!   of the thin-plate energy ([`FAIRNESS`]), which decides what the conditions leave free.
+//!   times a cell squared, with extra weight on cornered loops). The heights minimise the
+//!   squared misfit plus a small multiple of the thin-plate energy ([`FAIRNESS`]).
 //! - **At a corner** of the loop the two faces' conditions meet, and where their curvatures
 //!   across the corner differ (a round ending on a plane: the round's section has the round's
 //!   curvature where it reaches the plane, which is flat across its own curve) no surface is G2
@@ -31,8 +31,8 @@
 //!   other's. A plane's G2 with G1 makes the surface flat to the second order all along its
 //!   curve, so the passage is a stiff one, and asked over a few cells it pulls the surface off
 //!   the loop along the whole side. The corner's own station holds the position only; the G2
-//!   rows fade in over [`FADE_SHARE`] of the run from each corner to the next (a smoothstep of
-//!   the distance along the loop), a stretch of the loop's own, which finer grids then resolve,
+//!   rows fade in over [`FADE_SHARE`] of the run from each corner to the next (the fourth power
+//!   of a smoothstep of the distance along the loop), which finer grids then resolve,
 //!   and hold everywhere else. G1 rows fade likewise from a corner whose faces' tangent planes
 //!   disagree (`clash`), where no surface is G1 to both.
 //! - **Grids** of 4 to [`MAX_MATCHED_SPANS`] spans across the box's longer side are tried in turn,
@@ -315,7 +315,7 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
+fn solve(grid: &Grid, rows: &[Row], cell: f64, curvature_weight: f64) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -363,7 +363,12 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
             }
         }
         if let Some(([a, b], second, _)) = row.curvature {
-            let w = cell * cell * fade(row.to_corner) * fade(row.to_clash);
+            // Curvature conditions from the two sides disagree at a corner.
+            // Fade their weight faster than the gradient so they do not pull
+            // the patch back through a support plane in the first few cells.
+            // Increase the weight away from corners to retain the curvature fit
+            // along the remaining part of each seam.
+            let w = curvature_weight * cell * cell * fade(row.to_corner).det_powi(4) * fade(row.to_clash);
             if w > 0.0 {
                 // a² h_uu + 2ab h_uv + b² h_vv, the three derivatives' terms summed per control
                 // height.
@@ -457,6 +462,7 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize) -> Splin
     let extent = [hi[0] - lo[0], hi[1] - lo[1]];
     let longer = extent[0].max(extent[1]);
     let mut best = Shortfall::default();
+    let cornered = rows.iter().any(|r| r.corner);
     let mut level = level;
     while level <= MAX_MATCHED_SPANS {
         let spans = [0, 1].map(|d| ((extent[d] / longer * level as f64).ceil() as usize).clamp(1, level));
@@ -466,11 +472,43 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize) -> Splin
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let heights = solve(&grid, &rows, cell)?;
-        let [dev, ang, ang_all, cur, cur_all] = achieved(&grid, &heights, &rows, &frame)?;
+        let mut heights = solve(&grid, &rows, cell, if cornered { 2.0 } else { 1.0 })?;
+        let mut fit = achieved(&grid, &heights, &rows, &frame)?;
+        let within = |[dev, ang, _, cur, _]: [f64; 5]| dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol;
+        if cornered && holds && within(fit) {
+            // The seam direction on the sewn faces can differ from the sampled
+            // transverse direction. Leave half the curvature budget for this
+            // difference. A stiff fit everywhere would bend the interior too
+            // tightly for an offset, so only refit near the curvature limit.
+            if fit[3] > 0.5 * spec.curvature_tol {
+                let tighter = solve(&grid, &rows, cell, 8.0)?;
+                let checked = achieved(&grid, &tighter, &rows, &frame)?;
+                if within(checked) && checked[3] < fit[3] {
+                    heights = tighter;
+                    fit = checked;
+                }
+            }
+            // The tangent plane at q intercepts the height axis at h - grad(h)·q.
+            // If all G2 planes put the centroid on the same side, move one
+            // residual inside the seam and leave another for between stations.
+            // A constant shift preserves derivatives. Recheck all tolerances.
+            let side = |r: &Row| {
+                let (g, _) = r.gradient?;
+                r.curvature?;
+                Some(r.h - g[0] * r.q[0] - g[1] * r.q[1])
+            };
+            let sign = rows.first().and_then(side).unwrap_or_default().signum();
+            if rows.iter().all(|r| side(r).is_some_and(|h| sign * h > spec.tol)) {
+                for h in &mut heights {
+                    *h -= sign * (2.0 * fit[0]);
+                }
+                fit = achieved(&grid, &heights, &rows, &frame)?;
+            }
+        }
+        let [dev, ang, ang_all, cur, cur_all] = fit;
         let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
         best = best.min(s);
-        if dev <= spec.tol && ang <= spec.angle_tol && cur <= spec.curvature_tol && holds {
+        if holds && within(fit) {
             let surface = grid.surface(&heights, frame.o, frame.x, frame.y, frame.n)?;
             let fill = LoopFill {
                 surface,
