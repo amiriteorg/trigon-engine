@@ -1,6 +1,7 @@
 //! Static stress through Nightfall's study runner. With `SOLIDCRAFT_NIGHTFALL` naming `nf` the
 //! cantilever is checked against beam theory; without it, only the refusals that need no solver.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -30,8 +31,8 @@ fn a_cantilever_bends_as_beam_theory_says() {
     let mut s = cantilever();
     let r = s.execute("analysis.static_stress", &tip_load()).unwrap();
     // P L³ / 3 E I for 10 N at the tip of the 200 mm aluminium (69 GPa) beam.
-    let (p, l, e, i): (f64, f64, f64, f64) = (10.0, 200.0, 69_000.0, 10.0f64.powi(4) / 12.0);
-    let beam = p * l.powi(3) / (3.0 * e * i);
+    let (p, l, e, i): (f64, f64, f64, f64) = (10.0, 200.0, 69_000.0, 10.0f64.det_powi(4) / 12.0);
+    let beam = p * l.det_powi(3) / (3.0 * e * i);
     let d = r["max_displacement_mm"].as_f64().unwrap();
     assert!((d - beam).abs() < 0.02 * beam, "{d} vs {beam}");
     // The reactions balance the load.
