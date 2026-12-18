@@ -264,18 +264,46 @@ fn has_vertex(b: &Brep, p: [f64; 3]) -> bool {
         .any(|v| b.vertex(v).unwrap().point.distance(p) <= 1e-9)
 }
 
-/// The taper fit's round on the wedge, with `fixes`: the body (sound, its volume less the
-/// round's, the round closing to the tip (40, 0, 15)) or what failed.
-fn wedge_taper(fixes: Fixes) -> Result<(), String> {
-    let mut k = kernel(fixes);
-    let wedge = prism(&mut k, &[[0.0, 0.0], [40.0, 0.0], [0.0, 20.0]], 0.0, 15.0);
+fn walled_wedge(k: &mut Kernel) -> Brep {
+    let wedge = prism(k, &[[0.0, 0.0], [40.0, 0.0], [0.0, 20.0]], 0.0, 15.0);
     let wall = prism(
-        &mut k,
+        k,
         &[[40.0, 0.0], [0.0, 20.0], [0.0, 30.0], [40.0, 30.0]],
         -15.0,
         45.0,
     );
-    let mut b = boolean_union(&mut k, wedge, wall).unwrap();
+    boolean_union(k, wedge, wall).unwrap()
+}
+
+/// The front rail of a constant round is at z = 15 - r. Below the base it
+/// carries the end cap onto the exposed wall. Report the limiting radius so
+/// the caller can taper the round instead.
+#[test]
+fn constant_round_overlapping_the_end_wall_reports_the_face_limit() {
+    use solidcore::blend::fillet_executive::p3::NoRoomReason;
+
+    for radius in [16.0, 18.0] {
+        let mut k = kernel(Fixes::All);
+        let mut b = walled_wedge(&mut k);
+        let e = pick(&k, &b, [20.0, 0.0, 15.0]);
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_constant_radius_edges(&mut k, &[e], radius, 1, 1, 1.0)
+            .unwrap();
+        assert!(s.do_fillet(&mut k).is_err());
+        assert_eq!(
+            s.error_info().no_room_reason(),
+            Some(NoRoomReason::EndPastSideEdge)
+        );
+        assert!((s.fit_open_limit().unwrap() - 15.0).abs() < 1e-9);
+        assert_eq!(s.fit_size().unwrap().edge, Some(e));
+    }
+}
+
+/// The taper fit's round on the wedge, with `fixes`: the body (sound, its volume less the
+/// round's, the round closing to the tip (40, 0, 15)) or what failed.
+fn wedge_taper(fixes: Fixes) -> Result<(), String> {
+    let mut k = kernel(fixes);
+    let mut b = walled_wedge(&mut k);
     let before = volume(&k, &mut b);
     let (knots, radii) = taper(16.0);
     let mut r = round_variable(
