@@ -10,6 +10,8 @@
 //! paper does. Coverage (alpha) is never filtered, and uncovered pixels neither take part nor
 //! change.
 
+use cad_geom::det::DetMath;
+
 /// Per pixel: linear radiance and coverage (as the accumulation averages them), first-hit albedo
 /// and normal (zero where nothing was hit).
 pub struct Image<'a> {
@@ -60,7 +62,7 @@ pub fn denoise(img: &Image) -> Vec<[f32; 4]> {
     let (w, h) = (img.width as isize, img.height as isize);
     for pass in 0..PASSES {
         let step = 1isize << pass;
-        let sigma = SIGMA_LIGHT * 0.5f32.powi(pass as i32);
+        let sigma = SIGMA_LIGHT * 0.5f32.det_powi(pass as i32);
         let mut next = light.clone();
         for y in 0..h {
             for x in 0..w {
@@ -91,9 +93,9 @@ pub fn denoise(img: &Image) -> Vec<[f32; 4]> {
                         // readily as a bright one takes its dark ones (no darkening).
                         let scale = ((lum_p + luma(lq).abs()) * 0.5 + 0.05) * sigma;
                         let dl = luma([lq[0] - lp[0], lq[1] - lp[1], lq[2] - lp[2]]).abs() / scale;
-                        let da = (0..3).map(|k| (aq[k] - ap[k]).powi(2)).sum::<f32>() / (SIGMA_ALBEDO * SIGMA_ALBEDO);
+                        let da = (0..3).map(|k| (aq[k] - ap[k]).det_powi(2)).sum::<f32>() / (SIGMA_ALBEDO * SIGMA_ALBEDO);
                         let cos = (np[0] * nq[0] + np[1] * nq[1] + np[2] * nq[2]).max(0.0);
-                        let wt = kx * ky * (-dl * dl - da).exp() * cos.powi(NORMAL_POWER);
+                        let wt = kx * ky * (-dl * dl - da).det_exp() * cos.det_powi(NORMAL_POWER);
                         if !(wt > 0.0) || !wt.is_finite() {
                             continue;
                         }
@@ -138,7 +140,7 @@ mod tests {
 
     fn mean_and_rmse(values: &[f32], truth: f32) -> (f32, f32) {
         let mean = values.iter().sum::<f32>() / values.len() as f32;
-        let rmse = (values.iter().map(|v| (v - truth).powi(2)).sum::<f32>() / values.len() as f32).sqrt();
+        let rmse = (values.iter().map(|v| (v - truth).det_powi(2)).sum::<f32>() / values.len() as f32).sqrt();
         (mean, rmse)
     }
 

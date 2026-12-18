@@ -11,6 +11,7 @@
 //! `p(x, y) * W * H / (2 pi^2 sin(theta))`. [`Environment::sample`] and [`Environment::pdf`]
 //! are the CPU twins of the shader's `env_sample` and `env_pdf`.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -81,7 +82,7 @@ impl Environment {
         const H: u32 = 256;
         let radius = 14f64.to_radians();
         let soft = 2f64.to_radians();
-        let solid_angle = 2.0 * PI * (1.0 - radius.cos());
+        let solid_angle = 2.0 * PI * (1.0 - radius.det_cos());
         let lights: Vec<(Vec3, f64)> =
             solidcraft_render::studio::LIGHTS.iter().filter_map(|(d, s)| d.normalized().map(|d| (d, s / solid_angle))).collect();
         let mut pixels = Vec::with_capacity((W * H) as usize);
@@ -89,14 +90,14 @@ impl Environment {
             let theta = PI * (f64::from(y) + 0.5) / f64::from(H);
             for x in 0..W {
                 let phi = 2.0 * PI * (f64::from(x) + 0.5) / f64::from(W);
-                let d = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+                let d = Vec3::new(theta.det_sin() * phi.det_cos(), theta.det_sin() * phi.det_sin(), theta.det_cos());
                 // Dome: 0.25 at the horizon to 0.4 overhead; floor 0.08 with a soft horizon.
                 let sky = 0.25 + 0.15 * d.z.max(0.0);
                 let floor = 0.08;
                 let t = ((d.z + 0.05) / 0.1).clamp(0.0, 1.0);
                 let mut c = floor + (sky - floor) * t * t * (3.0 - 2.0 * t);
                 for (l, radiance) in &lights {
-                    let angle = d.dot(*l).clamp(-1.0, 1.0).acos();
+                    let angle = d.dot(*l).clamp(-1.0, 1.0).det_acos();
                     let edge = ((radius + soft * 0.5 - angle) / soft).clamp(0.0, 1.0);
                     c += radiance * edge;
                 }
@@ -118,20 +119,20 @@ impl Environment {
     }
 
     fn row_sin(&self, y: u32) -> f32 {
-        (PI * (f64::from(y) + 0.5) / f64::from(self.height)).sin() as f32
+        (PI * (f64::from(y) + 0.5) / f64::from(self.height)).det_sin() as f32
     }
 
     /// The pixel a direction falls in.
     fn pixel_of(&self, d: Vec3) -> (u32, u32, f64) {
         let z = d.z.clamp(-1.0, 1.0);
-        let theta = z.acos();
-        let mut u = d.y.atan2(d.x) / (2.0 * PI);
+        let theta = z.det_acos();
+        let mut u = d.y.det_atan2(d.x) / (2.0 * PI);
         if u < 0.0 {
             u += 1.0;
         }
         let x = ((u * f64::from(self.width)) as u32).min(self.width - 1);
         let y = ((theta / PI * f64::from(self.height)) as u32).min(self.height - 1);
-        (x, y, theta.sin())
+        (x, y, theta.det_sin())
     }
 
     /// Radiance arriving from direction `d` (environment frame).
@@ -207,7 +208,7 @@ impl Environment {
         let u = (x as f64 + f64::from(fx)) / w as f64;
         let v = (y as f64 + f64::from(fy)) / h as f64;
         let (theta, phi) = (v * PI, u * 2.0 * PI);
-        let d = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+        let d = Vec3::new(theta.det_sin() * phi.det_cos(), theta.det_sin() * phi.det_sin(), theta.det_cos());
         let pdf = self.pdf(tables, d);
         (pdf > 0.0).then_some((d, pdf))
     }
@@ -235,7 +236,7 @@ mod tests {
             let theta = PI * (i as f64 + 0.5) / nt as f64;
             for j in 0..np {
                 let phi = 2.0 * PI * (j as f64 + 0.5) / np as f64;
-                s += f(Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos())) * theta.sin();
+                s += f(Vec3::new(theta.det_sin() * phi.det_cos(), theta.det_sin() * phi.det_sin(), theta.det_cos())) * theta.det_sin();
             }
         }
         s * (PI / nt as f64) * (2.0 * PI / np as f64)
