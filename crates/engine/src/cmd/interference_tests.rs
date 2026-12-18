@@ -1786,3 +1786,18 @@ fn contact_meshes_bench() {
         count("mesh_plan")
     );
 }
+
+#[test]
+fn cancelled_bounds_cannot_clear_an_overlapping_pair() {
+    let mut s = Session::default();
+    for x in [0, 2] {
+        run(&mut s, "solid.sphere", json!({"radius": 5, "center": [x, 0, 0], "operation": "new"}));
+    }
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| super::interference(&mut s, &json!({}))).unwrap_err();
+    assert!(err.to_string().contains("could not bound"), "{err}");
+    let retry = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(retry["count"], 1, "{retry}");
+    assert_eq!(retry["unchecked"], json!([]));
+}

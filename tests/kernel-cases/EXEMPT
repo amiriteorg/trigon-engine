@@ -9,6 +9,7 @@
 # folder stopped taking cases (tests/kernel-cases/CASES) is listed here too, its reason naming
 # where it is tested: its kernel case in solidcore's corpus, or its test in its area's test file.
 
+analysis.static_stress            Nightfall study, no geometry change: load units, face points and refusals in crates/engine/src/cmd/analysis_tests.rs (owner: engine maintainers)
 annotation.begin                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.cancel                 model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.check                  model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs

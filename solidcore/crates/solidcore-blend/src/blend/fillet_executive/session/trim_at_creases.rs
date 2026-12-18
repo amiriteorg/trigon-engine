@@ -69,7 +69,7 @@ use crate::blend::fillet_cliff_overflow::{
     Refusal, SectionEnd,
 };
 use crate::blend::fillet_corner::p3::FilletCorner;
-use crate::blend::fillet_executive::p3::NoRoomReason;
+use crate::blend::fillet_executive::p3::{BrepCreationAccess, NoRoomReason};
 use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
@@ -1955,6 +1955,45 @@ impl FilletSession<'_> {
         Ok((springs, free))
     }
 
+    /// A corner piece on the boundary can be an end cap extending past a
+    /// support onto the exposed wall beyond it. The limit belongs to a round
+    /// sharing the cap's section, and to a support carrying a side of the cap.
+    /// Without that evidence the boundary hit stays a merge failure.
+    fn note_overlapping_end_fit(
+        &mut self,
+        k: &mut Kernel,
+        solver: FilletObject,
+        held: &BTreeSet<FaceId>,
+        tol: f64,
+    ) -> Result<Option<Point3>> {
+        let FilletObject::Solver(id) = solver else {
+            return Err(invalid("object is not a solver"));
+        };
+        let Some([offset, _]) = self.objects.solver(id)?.constant_offsets()? else {
+            return Ok(None);
+        };
+        let Some(fit) = self
+            .objects
+            .creation_largest_size_on_its_faces(k, solver, None)?
+        else {
+            return Ok(None);
+        };
+        let (Some(FilletObject::Topology(FilletBody::Target, EntityRef::Face(face))), Some(at)) =
+            (fit.face, fit.at)
+        else {
+            return Ok(None);
+        };
+        if held.contains(&face)
+            && fit.kind == crate::blend::fillet_executive::FitKind::Radius
+            && offset.abs() > fit.size + tol
+        {
+            self.executive
+                .note_open_fit(&self.objects, true, fit.size, fit.kind, solver)?;
+            return Ok(Some(at));
+        }
+        Ok(None)
+    }
+
     /// The fork's fit for a blend whose corners take the whole of its edge (a3d6d81): for a
     /// constant ball, the edge's length over what its corners take per unit radius at both
     /// ends (`sm_CornerTakesPerRadius`, over the solvers of the same radius), less the fit
@@ -2850,6 +2889,33 @@ impl FilletSession<'_> {
                     }
                 }
                 if on_boundary {
+                    if self.executive.cliff_overflow && !round_of.contains_key(&s) {
+                        let mut adjacent = BTreeSet::new();
+                        for e in face::p4::edges(&sheet, p, None, false, None)? {
+                            for f in edge::faces(&sheet, e, None)? {
+                                if let Some(&i) = round_of.get(&f).or_else(|| piece_round.get(&f)) {
+                                    adjacent.insert(i);
+                                }
+                            }
+                        }
+                        for i in adjacent {
+                            let (Some(&solver), Some(&edge)) =
+                                (solvers.get(i), blended_edges.get(i))
+                            else {
+                                continue;
+                            };
+                            if let Some(at) =
+                                self.note_overlapping_end_fit(k, solver, &held, tol)?
+                            {
+                                *site = Some((edge, at));
+                                return refuse_no_room(
+                                    note,
+                                    NoRoomReason::EndPastSideEdge,
+                                    "Fillet Error: the round's end extends past its side edge onto the body's boundary",
+                                );
+                            }
+                        }
+                    }
                     if let Some(&i) = round_of.get(&s) {
                         if let (Some(&edge_id), Some(curve)) =
                             (blended_edges.get(i), blended_curves.get(i))

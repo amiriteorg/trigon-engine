@@ -985,7 +985,7 @@ impl ApiBackend {
                 let argv: Vec<String> = std::iter::once(b.cli.to_string_lossy().into_owned()).chain(b.mcp_args()).collect();
                 Some(AgentProcess::spawn(&argv, &ctx.cwd, &["SOLIDCRAFT_CONTROL_TOKEN"], || {})?)
             }
-            (None, Some(tools)) => Some(super::in_app::start(tools.clone(), wake.clone())),
+            (None, Some(tools)) => super::in_app::start(tools.clone(), wake.clone()),
             (None, _) => None,
         };
         let handle = mcp.as_ref().map(AgentProcess::handle);

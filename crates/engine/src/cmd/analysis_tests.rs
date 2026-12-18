@@ -1,6 +1,7 @@
 //! Static stress through Nightfall's study runner. With `SOLIDCRAFT_NIGHTFALL` naming `nf` the
 //! cantilever is checked against beam theory; without it, only the refusals that need no solver.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -22,6 +23,38 @@ fn tip_load() -> Value {
 }
 
 #[test]
+fn study_preserves_face_points_and_load_units_without_a_solver() {
+    let mut p = tip_load();
+    p["loads"].as_array_mut().unwrap().push(json!({"faces": [[100, 5, 10], [100, 5, 0]], "pressure": 0.25}));
+    let study = super::study_spec("analysis.static_stress", &p, 69_000.0, 0.33, 3.3).unwrap();
+    assert_eq!(study["kind"], "static_structural");
+    assert_eq!(study["material"], json!({"youngs_modulus": "69000 MPa", "poisson_ratio": 0.33}));
+    assert_eq!(study["mesh"]["size"], "3.3 mm");
+    assert_eq!(
+        study["boundaries"],
+        json!([
+            {"type": "fixed", "faces": {"points": [[0.0, 5.0, 5.0]]}},
+            {"type": "force", "faces": {"points": [[200.0, 5.0, 5.0]]}, "value": ["0 N", "0 N", "-10 N"]},
+            {"type": "pressure", "faces": {"points": [[100.0, 5.0, 10.0], [100.0, 5.0, 0.0]]}, "value": "0.25 MPa"}
+        ])
+    );
+}
+
+#[test]
+fn study_refuses_ambiguous_loads_and_invalid_faces_without_a_solver() {
+    for (load, field) in [
+        (json!({"faces": [[100, 5, 10]], "force": [1, 0, 0], "pressure": 0.25}), "loads[1]"),
+        (json!({"faces": [[100, 5, 10]], "force": [1, 0]}), "loads[1].force"),
+        (json!({"faces": [], "pressure": 0.25}), "loads[1].faces"),
+    ] {
+        let mut p = tip_load();
+        p["loads"].as_array_mut().unwrap().push(load);
+        let error = super::study_spec("analysis.static_stress", &p, 69_000.0, 0.33, 3.3).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+}
+
+#[test]
 fn a_cantilever_bends_as_beam_theory_says() {
     if !nightfall() {
         eprintln!("SOLIDCRAFT_NIGHTFALL is not set: skipping");
@@ -30,8 +63,8 @@ fn a_cantilever_bends_as_beam_theory_says() {
     let mut s = cantilever();
     let r = s.execute("analysis.static_stress", &tip_load()).unwrap();
     // P L³ / 3 E I for 10 N at the tip of the 200 mm aluminium (69 GPa) beam.
-    let (p, l, e, i): (f64, f64, f64, f64) = (10.0, 200.0, 69_000.0, 10.0f64.powi(4) / 12.0);
-    let beam = p * l.powi(3) / (3.0 * e * i);
+    let (p, l, e, i): (f64, f64, f64, f64) = (10.0, 200.0, 69_000.0, 10.0f64.det_powi(4) / 12.0);
+    let beam = p * l.det_powi(3) / (3.0 * e * i);
     let d = r["max_displacement_mm"].as_f64().unwrap();
     assert!((d - beam).abs() < 0.02 * beam, "{d} vs {beam}");
     // The reactions balance the load.

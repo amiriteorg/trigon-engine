@@ -256,3 +256,10 @@ package(solidcraft-gpu) | package(solidcraft) | (package(solidcraft-ui-egui) & (
 ))
 """
 test-group = "windows-gpu"
+
+# This wall-clock scaling check compares millisecond solves. Run it after
+# the parallel workload so preemption cannot dominate the larger sample.
+[[profile.local-ci.overrides]]
+filter = "package(=solidcraft-sketch) & test(=tests::many_line_symmetries_solve_in_linear_time)"
+threads-required = "num-cpus"
+priority = -100

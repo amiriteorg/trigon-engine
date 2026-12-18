@@ -12525,15 +12525,16 @@ fn benchmark_structure_read() {
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
 }
 
-/// #4598: a file whose bore rim runs back and forth across the bore (as main exported a moved
-/// body's edge before) imports whole: the crossings of the rim's own pieces are left out of the
-/// triangulation, not asserted on, so the face meshes a little off the exact rod.
+/// #4598: both folded halves of the bore rim must be traced on the original faces.
 #[test]
 fn a_rim_that_runs_back_and_forth_imports_whole() {
     let imp = step_import(include_str!("../../../../tests/step-regressions/rod_doubled_edge.step")).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();
-    // The exact rod is 74 898.5 mm³; the rim's crossings left out shave a little off.
+    assert!(imp.warnings.iter().any(|w| w.contains("2 folded rim edges rebuilt")), "{:?}", imp.warnings);
+    // Integrate the removed chord length sqrt(400-y²)-10 across the radius-4
+    // bore disk and subtract from 24000π. Check the original envelope as well.
+    assert!((m.volume - 74_900.620_862_343).abs() < 1e-4, "volume {}", m.volume);
     assert!(rel(m.volume, 74_898.5) < 2e-3, "volume {}", m.volume);
     assert_eq!(m.merged.faces, 5);
 }

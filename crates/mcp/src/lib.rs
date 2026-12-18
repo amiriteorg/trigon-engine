@@ -15,6 +15,8 @@ mod batch_report;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
+mod in_app;
 mod mesh_warnings;
 mod options;
 mod plugin_tools;
@@ -39,6 +41,8 @@ pub use backend::Headless;
 pub use backend::Remote;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::SubscribeOutcome;
+#[cfg(not(target_arch = "wasm32"))]
+pub use in_app::in_app_server;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;

@@ -2307,7 +2307,7 @@ impl Coast {
             Some(p) => orbit_about(app, rect, f64::from(d.x), f64::from(d.y), p),
             None => orbit_camera(app, f64::from(d.x), f64::from(d.y)),
         }
-        let velocity = self.velocity * (-COAST_FRICTION * dt).exp();
+        let velocity = self.velocity * (-COAST_FRICTION * dt).det_exp();
         (velocity.length() >= COAST_STOP).then_some(Coast { velocity, ..self })
     }
 }

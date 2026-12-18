@@ -868,15 +868,33 @@ fn a_ring_touching_itself_at_a_vertex_meshes_strictly() {
     assert!((ring.area - 300.0 * PI).abs() < 0.05, "ring area {}", ring.area);
 }
 
-/// `rod_doubled_edge` (tests/step-regressions): one of its edges runs twice round its loop, and
-/// sampling it reaches the most nodes an edge may have. The face it bounds is left out of the
-/// plan and named with the edge; the other four faces are meshed, at the display and the export
-/// tolerance alike, where before the whole body was refused.
+#[test]
+fn rebuilt_bore_rim_meshes_every_face_at_both_tolerances() {
+    let text = include_str!("../../../tests/step-regressions/rod_doubled_edge.step");
+    let import = ok(crate::step_import(text));
+    let body = &import.bodies[0].body;
+    let rec = record(body);
+    assert_eq!(rec.faces.len(), 7);
+    for t in [crate::MeshTolerance::display_of(body.size()), crate::MeshTolerance::export_of(body.size())] {
+        let (plan, stats) = solidcore_tess::plan(&rec, &t, body.size()).unwrap();
+        assert!(stats.unmeshed.is_empty(), "{t:?}: {:?}", stats.unmeshed);
+        assert!(plan.faces_with_triangles(rec.faces.len()).iter().all(|h| *h));
+        assert_watertight(&plan.evaluate_mesh(), "rebuilt bore rim");
+    }
+}
+
+/// Keep testing the malformed sheet independently of whole-solid rim repair.
+/// Removing the two bore patches leaves the folded splines on the outer wall.
 #[test]
 fn a_face_whose_edge_cannot_be_sampled_is_left_out_and_the_rest_meshed() {
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/rod_doubled_edge.step")).unwrap();
-    let import = ok(crate::step_import(&text));
-    let body = &import.bodies[0].body;
+    let ex = solidcore_step::p21::parse(&text).unwrap();
+    let units = solidcore_step::units::context(&ex, 9);
+    let sheet =
+        solidcore_step::topology::read_solid_without(&ex, 1737, units, &solidcraft_smlib::pcurves::SmlibImportTrims, &[1192, 1644].into()).unwrap();
+    assert!(sheet.sheet);
+    let body = &ok(Body::from_record(sheet.brep));
+    assert_eq!(body.face_count(), 5);
     let rec = record(body);
     for t in [crate::MeshTolerance::display_of(body.size()), crate::MeshTolerance::export_of(body.size())] {
         let (plan, stats) = match solidcore_tess::plan(&rec, &t, body.size()) {

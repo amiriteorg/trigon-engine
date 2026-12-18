@@ -8528,6 +8528,36 @@ fn drawn_rims(body: &Brep, dir: Vec3) -> Vec<(usize, Vec<Piece>)> {
 const EDGE_ON_VIEWS: [[f64; 3]; 4] = [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.]];
 const EDGE_ON_PHASES: [f64; 5] = [0.3, 0.6131, 2.0, 3.5, 4.0];
 
+/// With Z up, the two cylinder rulings project at x = ±r. Their feet at z = 0
+/// have screen y = 0, where the bottom rim changes visibility even near its seam.
+#[test]
+fn an_oblique_cylinder_rim_changes_visibility_at_both_rulings() {
+    let body = cylinder_phased(15., 50., 0.6131);
+    for x in [-1., 1.] {
+        for y in [-1., 1.] {
+            let rims = drawn_rims(&body, Vec3::new(x, y, -1.));
+            let bottom = &rims[0].1;
+            for side in [-15., 15.] {
+                let foot = Vec2::new(side, 0.);
+                for state in [Visibility::Visible, Visibility::Hidden] {
+                    let gap = bottom
+                        .iter()
+                        .filter(|p| p.visibility == state)
+                        .flat_map(|p| {
+                            [
+                                p.geometry.first().unwrap().point_at(0.),
+                                p.geometry.last().unwrap().point_at(1.),
+                            ]
+                        })
+                        .map(|q| q.dist(foot))
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(gap < 1e-6, "({x},{y}) side {side} {state:?} gap {gap}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn an_edge_on_circle_is_one_line_wherever_its_seam_is() {
     // Seen side-on, a circle is a straight line 2r long. Where its start falls (the seam) must

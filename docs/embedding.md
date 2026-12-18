@@ -63,3 +63,15 @@ info, the session's system note and protocol error replies), log lines, and the 
 [compatibility.md](compatibility.md). The licence, notice and attribution texts in About stay as
 written: they are SolidCraft's licences. The window's title and the operating system's menus belong
 to the host's own window setup, not to this crate.
+
+## Native agent chat
+
+For API agents without a CLI and remote agents using MCP over ACP, add `solidcraft-mcp`
+from the same revision as the UI and register its server once before creating the first window.
+
+```rust
+solidcraft_ui_egui::agent_chat::install_in_app_server(solidcraft_mcp::in_app_server);
+```
+
+Each chat starts its own server on a worker thread. Requests still pass through the window's
+approval gate. Without registration, these agents have no in-process design tools.

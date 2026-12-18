@@ -1381,6 +1381,8 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
         agent_http: Some(std::sync::Arc::new(agent_http)),
         agent_http_stream: Some(std::sync::Arc::new(agent_http_stream)),
         secrets: Some(std::sync::Arc::new(Keychain("SolidCraft agent chat"))),
+        host_workspaces: Vec::new(),
+        product_looks: None,
         tickets_http: Some(std::sync::Arc::new(tickets_http)),
         #[cfg(feature = "usage-stats")]
         usage_http: Some(std::sync::Arc::new(usage_http)),
@@ -1949,6 +1951,7 @@ pub fn run() -> eframe::Result {
     solidcraft_look::install_tables();
     solidcraft_ui_egui::workspace::install_tabs();
     solidcraft_ui_egui::navigation_slots::install();
+    solidcraft_ui_egui::agent_chat::install_in_app_server(solidcraft_mcp::in_app_server);
     // On OCLP-patched Macs, wgpu picks a Metal Shading Language standard that the system's
     // compiler refuses (`invalid value 'metal3.2'`), because the patched OS reports a newer
     // macOS version than the GPU's Metal compiler supports. Re-launching with

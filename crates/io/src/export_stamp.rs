@@ -479,7 +479,7 @@ mod tests {
         // An Ed25519 key's label is the start of its own id: the key alone.
         let ed = ExportStamp {
             signer: Some("0a1b2c3d4e5f6a7b".into()),
-            signer_fingerprint: Some("0a1b2c3d4e5f6a7b".to_owned() + &"c".repeat(40) + "deadbeef"),
+            signer_fingerprint: Some(format!("0a1b2c3d4e5f6a7b{}deadbeef", "c".repeat(40))),
             ..stamp()
         };
         assert!(ed.line(None).ends_with("| Signed: key DEADBEEF"), "{}", ed.line(None));

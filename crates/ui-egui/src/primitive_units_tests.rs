@@ -974,10 +974,15 @@ fn wedge_dialog_makes_a_wedge_and_edits_it_into_a_prismatoid() {
     h.app.start("solid.wedge");
     h.frames(3);
     let mut d = h.app.dialog.take().unwrap();
-    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(10.0, 20.0, 30.0) });
+    // Make the second input deterministic even if automatic operation selection
+    // has not yet finished. Picking Point advances focus to Target Bodies.
     if let Kind::Primitive { operation, .. } = &mut d.kind {
         *operation = 2;
     }
+    crate::dialogs::targets::sync(&h.app.session, &mut d);
+    assert_eq!(d.active, 0);
+    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(10.0, 20.0, 30.0) });
+    assert_eq!(d.active, 1);
     h.app.dialog = Some(d);
     h.frames(2);
     assert_shown(&h, &[("X", "10 mm".into()), ("Y", "20 mm".into()), ("Z", "30 mm".into())]);

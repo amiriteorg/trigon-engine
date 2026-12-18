@@ -187,6 +187,7 @@ struct Mat {
     metallic: f32,
     alpha: f32,
     f0: vec3<f32>,
+    grazing: f32,
     lambert: bool,
 };
 
@@ -198,16 +199,16 @@ fn material(id: u32) -> Mat {
     let ior = bitcast<f32>(m1.z);
     let r = (ior - 1.0) / (ior + 1.0);
     let f0 = mix(vec3<f32>(r * r), m0.xyz, metallic);
-    return Mat(m0.xyz, m0.w, metallic, rough * rough, f0, m1.w != 0u);
+    return Mat(m0.xyz, m0.w, metallic, rough * rough, f0, select(1.0, metallic, ior == 1.0), m1.w != 0u);
 }
 
 fn avg3(v: vec3<f32>) -> f32 {
     return (v.x + v.y + v.z) * (1.0 / 3.0);
 }
 
-fn fresnel(f0: vec3<f32>, c: f32) -> vec3<f32> {
+fn fresnel(m: Mat, c: f32) -> vec3<f32> {
     let k = pow(1.0 - clamp(c, 0.0, 1.0), 5.0);
-    return f0 + (vec3<f32>(1.0) - f0) * k;
+    return m.f0 + (vec3<f32>(m.grazing) - m.f0) * k;
 }
 
 fn ggx_d(a: f32, nh: f32) -> f32 {
@@ -225,7 +226,7 @@ fn spec_prob(m: Mat, nv: f32) -> f32 {
     if (m.lambert) {
         return 0.0;
     }
-    let f = fresnel(m.f0, nv);
+    let f = fresnel(m, nv);
     let spec = avg3(f);
     let diff = avg3((vec3<f32>(1.0) - f) * m.base) * (1.0 - m.metallic);
     if (diff <= 0.0) {
@@ -255,9 +256,9 @@ fn bsdf_eval(m: Mat, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     let nh = clamp(h.z, 0.0, 1.0);
     let vh = clamp(dot(wo, h), 0.0, 1.0);
     let spec = ggx_d(m.alpha, nh) * smith_g1(m.alpha, nv) * smith_g1(m.alpha, nl) / (4.0 * nv * nl);
-    let f = fresnel(m.f0, vh);
-    let fv = fresnel(m.f0, nv);
-    let fl = fresnel(m.f0, nl);
+    let f = fresnel(m, vh);
+    let fv = fresnel(m, nv);
+    let fl = fresnel(m, nl);
     let diffuse = m.base * ((1.0 - m.metallic) / PI);
     return f * spec + (vec3<f32>(1.0) - fv) * (vec3<f32>(1.0) - fl) * diffuse;
 }

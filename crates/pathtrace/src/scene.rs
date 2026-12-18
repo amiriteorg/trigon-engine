@@ -7,6 +7,7 @@
 //! legacy scalar look becomes a rough dielectric of its colour ([`Material::scalar`]), with its
 //! opacity traced as stochastic coverage (not refraction).
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, HashMap};
 
 use cad_values::Vec3;
@@ -17,7 +18,7 @@ use solidcraft_viewport::surface::OpaqueSurface;
 /// An sRGB-encoded 8-bit channel as linear light (IEC 61966-2-1).
 pub fn srgb8_to_linear(channel: u8) -> f64 {
     let c = f64::from(channel) / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).det_powf(2.4) }
 }
 
 use crate::{Error, Result, reserve};

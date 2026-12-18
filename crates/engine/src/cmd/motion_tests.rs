@@ -3102,9 +3102,37 @@ fn associative_trace_follows_parametric_study_and_warns_when_broken() {
     assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
 }
 
-/// What a kept trace reads is gathered along the joints from its part, a pass for each link of a
-/// chain: whether a joint's end is grounded is looked up, not searched for through the design on
-/// every pass. A trace at the end of a chain of 3,000 hinges took 19 s for each refresh.
+#[test]
+fn motion_trace_stops_at_ground_but_follows_explicit_links() {
+    use solidcraft_doc::motion::{MotionTrace, TraceMotion};
+    let mut s = slider_and_hinge_with_params();
+    let rail = s.doc.assembly.joints[0].clone();
+    let hinge = s.doc.assembly.joints[1].clone();
+    let trace = MotionTrace {
+        sketch: 0,
+        wire: String::new(),
+        occurrence: vec![hinge.b.occurrence],
+        point: hinge.b.clone(),
+        motion: TraceMotion::Joint { joint: hinge.id, index: 0, from: json!(0), to: json!(1) },
+        samples: None,
+        seeds: Vec::new(),
+    };
+    let (placements, joints) = super::associative::graph(&s, &trace);
+    assert_eq!(placements, [hinge.a.occurrence, hinge.b.occurrence].into());
+    assert_eq!(joints, [hinge.id].into());
+
+    let d = s.doc_mut();
+    d.occurrences.iter_mut().find(|o| o.id == hinge.a.occurrence).unwrap().grounded = false;
+    assert_eq!(super::associative::graph(&s, &trace).1, [hinge.id, rail.id].into());
+    s.doc_mut().assembly.joints[0].suppressed = true;
+    assert_eq!(super::associative::graph(&s, &trace).1, [hinge.id].into());
+    let link = serde_json::from_value(json!({"a":rail.id,"b":hinge.id,"ratio":1.0})).unwrap();
+    s.doc_mut().assembly.links.push(link);
+    assert_eq!(super::associative::graph(&s, &trace).1, [hinge.id, rail.id].into());
+}
+
+/// Gathering dependencies must remain fast even when the joints are stored in the
+/// opposite order to traversal from the traced lid.
 #[test]
 fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second() {
     let mut s = Session::default();
@@ -3133,7 +3161,7 @@ fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_seco
     let hinge = s.doc.assembly.joints[0].clone();
     let lid = s.doc.occurrences.iter().find(|o| o.id == hinge.b.occurrence).unwrap().clone();
     // 3,000 more lids, each hinged to the one before; the joints are listed from the base out, so
-    // gathering from the far end takes one link a pass.
+    // a repeated forward scan would discover only one link per pass.
     let d = s.doc_mut();
     let mut next = d.next_id;
     let mut prev = lid.id;

@@ -853,3 +853,68 @@ fn yz_three_point_arc_pill_revolves_to_a_capsule() {
     let measured = solidcraft_kernel::measure(body).unwrap();
     assert!((measured.volume - expected).abs() < 0.01, "{} vs {expected}", measured.volume);
 }
+
+// Freeze the two macOS full-turn failures from the Truck branch. Re-generating the
+// scripts here would pick different edges and derive placements from a different mesh.
+fn full_turn(inner: f64, outer: f64, height: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[inner,0],"p1":[outer,height]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"angle":"360 deg","axis":"Z"}));
+    let state = s.model.state();
+    let body = &state.bodies[0].body;
+    let bounds = body.exact_bounds().unwrap();
+    assert_eq!(bounds.min, Vec3::new(-outer, -outer, -height));
+    assert_eq!(bounds.max, Vec3::new(outer, outer, 0.0));
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((volume - PI * (outer * outer - inner * inner) * height).abs() < 1e-6, "{volume}");
+    s
+}
+
+fn check_join(s: &mut Session, cylinder: Value, expected_faces: u64, expected_edges: u64) {
+    let before = run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let radius = cylinder["radius"].as_f64().unwrap();
+    let height = cylinder["height"].as_f64().unwrap();
+    run(s, "solid.cylinder", cylinder);
+    for b in &s.model.state().bodies {
+        let errors = b.body.validity();
+        assert!(errors.is_empty(), "{}: {errors:?}", b.name);
+    }
+    let total = &run(s, "inspect.measure", json!({}))["total"];
+    let added = total["volume_mm3"].as_f64().unwrap() - before;
+    assert!(added > 0.0 && added < PI * radius * radius * height, "{total}");
+    assert_eq!(total["faces"], expected_faces, "{total}");
+    assert_eq!(total["edges"], expected_edges, "{total}");
+}
+
+#[test]
+fn full_turn_filleted_ring_seed_36() {
+    let mut s = full_turn(2.5, 25.0, 27.5);
+    run(&mut s, "solid.cylinder", json!({"axis": [0.0, 0.0, 1.0], "base": [25.0, 25.0, -17.5], "height": 12.5, "operation": "cut", "radius": 2.5}));
+    run(&mut s, "solid.box", json!({"corner": [25.0, -22.5, -27.5], "height": 2.5, "length": 25.0, "operation": "join", "width": 22.5}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-25.0, 1.0658141036401503e-14, 0.0], [25.00007544740862, -11.250034107846457, -27.49988904099756], [1.2499999999999987, -2.165063509461097, 0.0]], "radius": 0.5}),
+    );
+    check_join(&mut s, json!({"axis": [1.0, 0.0, 0.0], "base": [-25.0, -25.0, -25.0], "height": 22.5, "operation": "join", "radius": 3.75}), 16, 34);
+}
+
+#[test]
+fn full_turn_drilled_cylinder_seed_71() {
+    let mut s = full_turn(0.0, 12.5, 30.0);
+    run(&mut s, "solid.box", json!({"corner": [7.5, -12.499999999999998, -2.5], "height": 20.0, "length": 7.5, "operation": "cut", "width": 5.0}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"axis": [0.0, 1.0, 0.0], "base": [12.500000000000021, 12.490751016121916, -20.0], "height": 5.0, "operation": "cut", "radius": 8.75}),
+    );
+    run(&mut s, "solid.hole", json!({"depth": 12.5, "diameter": 8.0, "position": [8.75, -7.499999999999997, -1.25]}));
+    check_join(
+        &mut s,
+        json!({"axis": [0.0, 0.0, 1.0], "base": [12.500000000000021, 7.5, -5.0], "height": 12.5, "operation": "join", "radius": 6.25}),
+        13,
+        33,
+    );
+}

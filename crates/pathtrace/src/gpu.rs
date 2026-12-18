@@ -7,6 +7,7 @@
 //! command buffer runs long enough to trip a mobile GPU watchdog. Device loss, validation and
 //! out-of-memory errors come back as [`Error`]s, never panics.
 
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -440,7 +441,7 @@ impl Tracer {
             // Row `axis` of R = Rz(-rot) * to_frame, as the images of the world basis.
             let image = |e: Vec3| {
                 let f = cam.to_frame(e);
-                let (s, c) = (-rot).sin_cos();
+                let (s, c) = (-rot).det_sin_cos();
                 let v = Vec3::new(c * f.x - s * f.y, s * f.x + c * f.y, f.z);
                 [v.x, v.y, v.z][axis]
             };
@@ -622,7 +623,7 @@ impl Tracer {
     pub fn rgba8(&self) -> Result<Vec<u8>> {
         let (w, h) = (self.settings.width, self.settings.height);
         let bg = self.settings.background.map(|c| crate::scene::srgb8_to_linear(c) as f32);
-        let exposure = (2f64.powf(self.settings.exposure_ev)) as f32;
+        let exposure = (2f64.det_powf(self.settings.exposure_ev)) as f32;
         let tone: [[u32; 4]; 2] = [
             [w, h, self.samples, u32::from(self.settings.transparent_background)],
             [bg[0].to_bits(), bg[1].to_bits(), bg[2].to_bits(), exposure.to_bits()],

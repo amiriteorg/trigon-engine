@@ -3,8 +3,10 @@
 //! adapter; `SOLIDCRAFT_REQUIRE_GPU=1` makes a missing adapter a failure.
 
 use std::f64::consts::PI;
+use std::io::Write as _;
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
@@ -23,12 +25,12 @@ fn gpu() -> Option<Arc<Gpu>> {
     static GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
     match GPU.get_or_init(|| Gpu::headless().map(Arc::new).map_err(|e| e.to_string())) {
         Ok(g) => {
-            eprintln!("GPU: {}", g.adapter_name());
+            let _ = writeln!(std::io::stderr(), "GPU: {}", g.adapter_name());
             Some(g.clone())
         }
         Err(e) if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_some() => panic!("a GPU is required here: {e}"),
         Err(e) => {
-            eprintln!("skipping: {e}");
+            let _ = writeln!(std::io::stderr(), "skipping: {e}");
             None
         }
     }
@@ -41,7 +43,7 @@ fn sphere(c: Vec3, r: f64, stacks: u32, slices: u32) -> Mesh {
         let theta = PI * f64::from(i) / f64::from(stacks);
         for j in 0..=slices {
             let phi = 2.0 * PI * f64::from(j) / f64::from(slices);
-            let n = Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos());
+            let n = Vec3::new(theta.det_sin() * phi.det_cos(), theta.det_sin() * phi.det_sin(), theta.det_cos());
             m.positions.push(c + n * r);
             m.normals.push(n);
         }
@@ -158,8 +160,10 @@ fn white_furnace_converges_to_the_environment_radiance() {
 fn centre_of_a_sphere_shows_the_cpu_directional_albedo() {
     let Some(gpu) = gpu() else { return };
     let env = Environment::constant([1.0; 3]).unwrap();
-    for (base, metallic, roughness) in [(0.8f32, 0.0f32, 0.5f32), (0.9, 1.0, 0.3), (0.6, 0.5, 0.8)] {
-        let m = Material { base_color: [base; 3], opacity: 1.0, metallic, roughness, ior: 1.5, lambertian: false };
+    for (base, metallic, roughness, ior) in
+        [(0.8, 0.0, 0.5, 1.5), (0.9, 1.0, 0.3, 1.5), (0.6, 0.5, 0.8, 1.5), (0.6, 0.5, 0.8, 1.0), (1.0, 0.0, 1.0, 1.0)]
+    {
+        let m = Material { base_color: [base; 3], opacity: 1.0, metallic, roughness, ior, lambertian: false };
         let scene = flat(&[sphere(Vec3::ZERO, 10.0, 64, 128)], m);
         let settings = Settings { camera: ortho(StandardView::Front, 30.0), width: 33, height: 33, max_bounces: 4, ..Default::default() };
         let px = render(&gpu, &scene, &env, settings, 2048);
@@ -179,7 +183,7 @@ fn centre_of_a_sphere_shows_the_cpu_directional_albedo() {
             for j in 0..np {
                 let phi = 2.0 * PI * (j as f64 + 0.5) / np as f64;
                 let s = (1.0 - mu * mu).sqrt();
-                albedo += bsdf.eval(Vec3::Z, Vec3::new(s * phi.cos(), s * phi.sin(), mu)).x * mu;
+                albedo += bsdf.eval(Vec3::Z, Vec3::new(s * phi.det_cos(), s * phi.det_sin(), mu)).x * mu;
             }
         }
         albedo *= 2.0 * PI / (nt * np) as f64;
@@ -358,7 +362,7 @@ fn a_denoised_few_sample_render_is_closer_to_the_converged_one() {
             if a[3] >= 1.0 && b[3] >= 1.0 {
                 for k in 0..3 {
                     let (x, y) = (f64::from(a[k].min(4.0)), f64::from(b[k].min(4.0)));
-                    se += (x - y).powi(2);
+                    se += (x - y).det_powi(2);
                     sum += x;
                     sum_truth += y;
                 }

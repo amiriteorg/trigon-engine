@@ -1390,6 +1390,7 @@ pub fn hidden_lines_on(
                 .abs()
                 .max(def.offset.y.abs())
                 .max(def.offset.z.abs());
+        let local_d = p.local_dir(view.d);
         for (ei, e) in def.edges.iter().enumerate().filter(|(_, e)| drawable(e)) {
             let domain = e.curve.domain();
             let ranges = e
@@ -1431,7 +1432,7 @@ pub fn hidden_lines_on(
                     own_eps,
                     samples: Vec::new(),
                     sags: Vec::new(),
-                    splits: Vec::new(),
+                    splits: cylinder_cuts(e, range, def, local_d),
                 });
             }
         }
@@ -2192,6 +2193,31 @@ fn classify_track(t: &Track, ctx: &Ctx, shadows: &ShadowIndex) -> Result<Vec<Pie
     Ok(pieces)
 }
 
+/// A cylinder's ruling touches its rim without crossing it. The rim's chords can
+/// all miss the ruling, and a visibility ray near the touch cannot distinguish the
+/// second hit from its own start. On the cylinder, the rulings are the extremes
+/// perpendicular to both the axis and the local sight direction.
+fn cylinder_cuts(edge: &EdgeData, range: [f64; 2], def: &Prepared, d: Vec3) -> Vec<f64> {
+    let C3::Arc { x, y, r, .. } = &edge.curve else {
+        return Vec::new();
+    };
+    let mut cuts = Vec::new();
+    for face in edge.faces.iter().filter_map(|i| def.faces.get(*i)) {
+        let Analytic::Cylinder { a, .. } = face.analytic else {
+            continue;
+        };
+        let across = a.cross(d);
+        if across.len() > 0. {
+            cuts.extend(arc_extrema(
+                range,
+                x.dot(across) * r[0],
+                y.dot(across) * r[1],
+            ));
+        }
+    }
+    cuts
+}
+
 /// Where an arc seen edge-on turns back on screen, inside `range`: at base + k pi, where its
 /// screen image `centre + U cos t + V sin t` along its line is furthest from the centre. None for
 /// anything else. The rotation alone: a far translation would round the directions.
@@ -2213,7 +2239,12 @@ fn fold_cuts(c: &C3, range: [f64; 2], p: &Placement, view: &View) -> Vec<f64> {
         return Vec::new();
     }
     let along = |w: [f64; 2]| (w[0] * long[0] + w[1] * long[1]) / len;
-    let base = det::atan2(along(v), along(u));
+    arc_extrema(range, along(u), along(v))
+}
+
+/// Interior extrema of u cos(t) + v sin(t), spaced half a turn apart.
+fn arc_extrema(range: [f64; 2], u: f64, v: f64) -> Vec<f64> {
+    let base = det::atan2(v, u);
     let pi = std::f64::consts::PI;
     let (lo, hi) = (range[0].min(range[1]), range[0].max(range[1]));
     if !(lo.is_finite() && hi.is_finite()) || hi - lo > 4. * pi {

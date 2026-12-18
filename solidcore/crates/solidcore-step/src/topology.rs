@@ -588,6 +588,112 @@ fn read_with<'a>(
     }
 }
 
+/// A positive-weight spline patch lies in the convex hull of its control net.
+/// Project onto the normal of the plane through the chord and a boundary ruling.
+/// A sample outside that interval proves a gap, independent of pcurve fitting.
+/// Require backtracking along the chord too. Sampling can miss a fold, never
+/// certify one from a control polygon that the curve itself does not follow.
+fn folded_off_patch(edge: &EdgeB, patch: &BSurface, a: Vec3, b: Vec3) -> Option<bool> {
+    let BSurface::RationalSpline { homogeneous, .. } = patch else { return None };
+    let point = |&[x, y, z, w]: &[f64; 4]| (w > 0.0).then(|| Vec3::new(x / w, y / w, z / w));
+    let chord = (b - a).normalized()?;
+    let row = homogeneous.first()?;
+    let normal = chord.cross(point(row.last()?)? - point(row.first()?)?).normalized()?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for pole in homogeneous.iter().flatten() {
+        let d = (point(pole)? - a).dot(normal);
+        if !d.is_finite() {
+            return None;
+        }
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    let curve = CurveEval::new(&edge.curve).ok()?;
+    let [start, end] = edge.interval;
+    let mut furthest = 0.0_f64;
+    let (mut outside, mut backwards) = (false, false);
+    // A fixed work bound, independent of the number of spans.
+    for i in 1..32 {
+        let delta = curve.point(start + (end - start) * f64::from(i) / 32.0)? - a;
+        let d = delta.dot(normal);
+        outside |= d < lo - MAX_TOLERANCE || d > hi + MAX_TOLERANCE;
+        let along = delta.dot(chord);
+        backwards |= along < furthest - MAX_TOLERANCE;
+        furthest = furthest.max(along);
+    }
+    Some(outside && backwards)
+}
+
+/// Two complementary arcs of a rim can both have been written as repeated
+/// traversals. Replace them together, only with two distinct supporting patches
+/// and exactly two uses of each edge. Keep the existing vertices and coedges.
+fn rebuild_folded_rims(asm: &mut Assembly<'_>) -> usize {
+    let mut pairs = Vec::new();
+    let mut uses = HashMap::<u32, Vec<usize>>::new();
+    for (face, f) in asm.faces.iter().enumerate() {
+        for bound in &f.loops {
+            let Bound::Edges(edges) = bound else { continue };
+            let &[(x, _), (y, _)] = edges.as_slice() else { continue };
+            if x != y
+                && [x, y]
+                    .iter()
+                    .all(|&i| asm.edges.get(i as usize).is_some_and(|e| matches!(e.curve, BCurve::Spline { .. } | BCurve::RationalSpline { .. })))
+            {
+                pairs.push((face, x, y));
+                uses.entry(x).or_default();
+                uses.entry(y).or_default();
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return 0;
+    }
+    for (face, f) in asm.faces.iter().enumerate() {
+        for bound in &f.loops {
+            if let Bound::Edges(edges) = bound {
+                for (id, _) in edges {
+                    if let Some(list) = uses.get_mut(id) {
+                        list.push(face);
+                    }
+                }
+            }
+        }
+    }
+    let mut count = 0;
+    for (face, x, y) in pairs {
+        let other = |id| {
+            let &[i, j] = uses.get(&id)?.as_slice() else { return None };
+            (i != j).then_some(if i == face { j } else { i })
+        };
+        let (Some(i), Some(j)) = (other(x), other(y)) else { continue };
+        if i == j {
+            continue;
+        }
+        let trace = |id: u32, side: usize| {
+            let edge = asm.edges.get(id as usize)?;
+            let [v, w] = edge.vertices;
+            let (a, b) = (v3(asm.point(v).ok()?), v3(asm.point(w).ok()?));
+            let patch = &asm.faces.get(side)?.surface;
+            if !folded_off_patch(edge, patch, a, b)? {
+                return None;
+            }
+            let wall = &asm.faces.get(face)?.surface;
+            let (curve, interval) = crate::kernel::intersection_between(patch, wall, a, b, asm.tol, asm.stated).ok()?.ok()?;
+            let eval = CurveEval::new(&curve).ok()?;
+            (eval.point(interval[0])?.dist(a) <= asm.stated && eval.point(interval[1])?.dist(b) <= asm.stated).then_some((curve, interval))
+        };
+        let Some(first) = trace(x, i) else { continue };
+        let Some(second) = trace(y, j) else { continue };
+        for (id, replacement) in [(x, first), (y, second)] {
+            if let Some(edge) = asm.edges.get_mut(id as usize) {
+                (edge.curve, edge.interval) = replacement;
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 fn read_at<'a>(
     ex: &'a Exchange,
     reader: &mut Reader<'a>,
@@ -613,9 +719,17 @@ fn read_at<'a>(
         skipped |= any;
         shells.push(faces);
     }
-    let solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
+    // Only whole solids with a trim builder can validate the new intersections on both faces.
+    let rebuilt =
+        if !skipped && !sheets && trims.is_some() && matches!(kind, Kind::Solid | Kind::Voids) { rebuild_folded_rims(&mut b.asm) } else { 0 };
+    let mut solid = b.finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind });
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
+    }
+    if rebuilt > 0
+        && let Ok(body) = &mut solid
+    {
+        body.notes.push(format!("{rebuilt} folded rim edges rebuilt from their faces' intersections"));
     }
     solid
 }

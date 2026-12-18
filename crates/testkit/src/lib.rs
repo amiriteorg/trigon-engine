@@ -18,6 +18,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
+/// The native host's real server for chat tests that run without the desktop app.
+#[cfg(all(feature = "in-app-mcp", not(target_arch = "wasm32")))]
+pub use solidcraft_mcp::in_app_server;
+
 /// A deterministic xorshift64 stream.
 struct Rng(u64);
 

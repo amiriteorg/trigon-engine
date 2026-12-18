@@ -152,27 +152,23 @@ const NO_READ_BACK: &[&str] = &[];
 /// 9 control points where it had 11 with a first span of 8.5e-8 mm whose control points coincided.
 /// Topology, every entity before that face and the volume (1722.084692653) are unchanged; the
 /// file and its export now read without SMLib's checks #36 and #15 failing ("needs repair").
-/// Entries whose export's bytes differ only on macOS's math functions, beside the pinned values
-/// above: the reader's seam split now lands on the edge's own knot, and the pcurves made beside it
-/// carry macOS libm's rounding for these fixtures (on Linux the split solves within the export's
-/// written precision of the knot already, so the pinned values are unchanged). When #15405 (one
-/// pure-Rust libm) lands, macOS writes Linux's bytes and this set should go, as #19284 expects of
-/// the engine's export set.
+/// Both rod_doubled_edge paths now export the closed cross-bored rod after tracing
+/// the two folded arcs. Its seven faces enclose 74,900.62086234 mm³ on readback.
+/// Keep only macOS exports that still differ from the shared table. After the
+/// deterministic math switch nine former overrides match the shared bytes.
+/// Two independent macOS runs agreed on the remaining fixture digests and
+/// preserved face counts, volume and area on readback.
 #[cfg(target_os = "macos")]
 #[rustfmt::skip]
 const DIGESTS_MACOS: &[(&str, &str)] = &[
-    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "f4e545e6df232736"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "ef5f1b70be16e528"),
-    ("tests/kernel-cases/import/258-cone-point-vertex/input.step", "4bcaf00c71d3beca"),
-    ("tests/kernel-cases/import/258-cone-to-point/input.step", "e9765615a698856d"),
-    ("tests/kernel-cases/import/4005-cylinder-written-as-near-zero-cone/input.step", "ace0f6500312d1e1"),
-    ("tests/step-conformance/cone_point.step", "0345ac19b0d17681"),
-    ("tests/step-conformance/cone_point_vertex.step", "96c735326c578395"),
-    ("tests/step-conformance/grooved_shaft.step", "e08ae1efaaae2696"),
-    ("tests/step-conformance/torus_ring_nurbs.step", "da19bc4c96521d68"),
-    ("tests/step-regressions/bent_strip_micrometre_cuts.step", "31fdfe6a34c0efbc"),
-    ("tests/step-regressions/hole_round_revolved.step", "1749e03c3c2f194a"),
-    ("tests/step-regressions/rod_doubled_edge.step", "ef5f1b70be16e528"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "e277845d64c64e05"),
+    ("tests/step-conformance/cylinder_inch.step", "885161835ff6f7e7"),
+    ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "10205667d1003636"),
+    ("tests/step-regressions/curve_warnings_block.step", "8f67cfc7269c3aa3"),
+    ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "07ac2f82e6bbfe7c"),
+    ("tests/step-regressions/swept_tube_last_wall.step", "37fa0abf7c51eb7b"),
+    ("tests/step-regressions/torus_patch_and_rest.step", "021df09f0ee43427"),
+    ("tests/step-regressions/tube_windows_covering_every_angle.step", "391d9bb5c7644a82"),
     ("(assembly)", "4256f9f7676566de"),
 ];
 
@@ -199,7 +195,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-side-edge-bulging-into-its-gap.step", "f69c2c4bb066ee1f"),
     ("solidcore/crates/solidcore-step/tests/fixtures/cone-wall-starting-at-a-vertex-coarse-tolerance.step", "299a413ead9e56dc"),
     ("solidcore/crates/solidcore-step/tests/fixtures/discord-2026-10-30-fillet.step", "0cb877702d6d2640"),
-    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "2dc60108a9199d81"),
+    ("solidcore/crates/solidcore-step/tests/fixtures/rod_doubled_edge.step", "0fb262fabb3e8b02"),
     // #431: remeasuring the 24 over-wide edges and their vertices changes only #8, the
     // exported uncertainty, from 0.00010310795324751082 mm to 9.994469179163577E-5 mm.
     ("solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step", "bc5058ffbe75374e"),
@@ -250,12 +246,13 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/cylinder_rim_two_edges_at_spline_seam.step", "8f0205848faca50c"),
     ("tests/step-regressions/cylinder_spline_rims.step", "ed34ee7908eddf1d"),
     ("tests/step-regressions/cylinders_offset_by_a_strip.step", "9e227c320bec5ff8"),
+    ("tests/step-regressions/elliptic_segment.step", "2e0709f084f5a1b1"),
     ("tests/step-regressions/grooved_shaft_one_cylinder_face.step", "3f37d2b9d6ff6c7a"),
     ("tests/step-regressions/grooved_shaft_without_outer_bound.step", "6d71a0aace555fe6"),
     ("tests/step-regressions/hole_round_revolved.step", "260e07ac4dec005d"),
     ("tests/step-regressions/net_steps_back_within_tolerance.step", "f05af8eafaea1448"),
     ("tests/step-regressions/rod_cross_hole_rim_off_curve_start.step", "9a0a7306662bdff7"),
-    ("tests/step-regressions/rod_doubled_edge.step", "2dc60108a9199d81"),
+    ("tests/step-regressions/rod_doubled_edge.step", "0fb262fabb3e8b02"),
     ("tests/step-regressions/rounded_disc_cut_vertices_off.step", "a0003d8feb3cfb6e"),
     ("tests/step-regressions/stepped_block_lens.step", "04c9ae5be0257814"),
     ("tests/step-regressions/stepped_block_plain.step", "1c2cdf7982d5694f"),
@@ -347,6 +344,20 @@ fn fixed_input_digest(name: &str, live: &[solidcraft_kernel::ImportedBody], head
         return Some("87df449c1ae0a37d".to_string());
     }
     Some(digest(&bytes))
+}
+
+/// Exercise the repaired rim even on runs that omit the full export corpus.
+#[test]
+fn the_rebuilt_rod_keeps_its_export_and_reads_back_whole() {
+    let name = "tests/step-regressions/rod_doubled_edge.step";
+    let import = step_import(include_str!("../../../tests/step-regressions/rod_doubled_edge.step")).unwrap();
+    let [rod] = import.bodies.as_slice() else { panic!("{:?}", import.warnings) };
+    let body = ExportBody { name: rod.name.clone(), body: &rod.body, color: rod.color };
+    let header = StepHeader { file_name: "rod_doubled_edge.step".into(), ..Default::default() };
+    let text = step_export_bodies(&[body], &header).unwrap();
+    let expected = with_macos_digests(DIGESTS.iter().map(|(n, d)| ((*n).to_string(), (*d).to_string())).collect());
+    assert_eq!(digest(&text), expected.iter().find(|(n, _)| n == name).unwrap().1);
+    round_trip(name, &measures(&import.bodies), &text).unwrap();
 }
 
 #[test]

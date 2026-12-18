@@ -1,0 +1,1 @@
+blend: G2 setback corners ease conflicting curvature at the ends of seams and keep the fitted boundary inside the supporting planes of a box

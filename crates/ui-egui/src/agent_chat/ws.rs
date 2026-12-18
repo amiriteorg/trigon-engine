@@ -411,6 +411,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_token_never_goes_over_plain_ws_to_another_computer() {
+        crate::i18n::install();
         let ep = parse_ws_url("ws://agent.example.com/acp").unwrap();
         assert!(WsTransport::connect(&ep, Some("s3cret"), || {}).is_err());
         assert!(WsTransport::connect(&ep, Some("bad\ntoken"), || {}).is_err());
@@ -422,6 +423,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_refused_handshake_says_so() {
+        crate::i18n::install();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {

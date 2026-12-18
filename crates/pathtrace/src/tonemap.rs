@@ -5,6 +5,8 @@
 //! ("ACES Filmic Tone Mapping Curve", 2016), applied per channel to linear radiance scaled by
 //! `2^exposure`. It is an approximation of the ACES look, not an ACES pipeline.
 
+use cad_geom::det::DetMath;
+
 /// Narkowicz's ACES fit, clamped to [0, 1].
 pub fn aces(x: f32) -> f32 {
     // Saturated well before 1e4; the bound keeps x * x finite.
@@ -15,7 +17,7 @@ pub fn aces(x: f32) -> f32 {
 /// Linear [0, 1] → sRGB-encoded [0, 1] (the IEC 61966-2-1 piecewise curve).
 pub fn encode_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.det_powf(1.0 / 2.4) - 0.055 }
 }
 
 /// One accumulated pixel `(sum of radiance * coverage, sum of coverage)` over `samples` to

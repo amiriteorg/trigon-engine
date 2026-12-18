@@ -15,6 +15,7 @@
 //!
 //! Everything here works in a local frame with the shading normal along +Z.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::Vec3;
@@ -59,8 +60,11 @@ impl Bsdf {
     }
 
     fn fresnel(&self, cos: f64) -> Vec3 {
-        let k = (1.0 - cos.clamp(0.0, 1.0)).powi(5);
-        self.f0 + (Vec3::new(1.0, 1.0, 1.0) - self.f0) * k
+        let k = (1.0 - cos.clamp(0.0, 1.0)).det_powi(5);
+        // An index-matched dielectric contributes nothing to F0 or grazing
+        // reflectance. Only the metal fraction remains, as in OpaqueSurface.
+        let grazing = if self.f0 == self.base * self.metallic { self.metallic } else { 1.0 };
+        self.f0 + (Vec3::new(grazing, grazing, grazing) - self.f0) * k
     }
 
     fn d(&self, nh: f64) -> f64 {
@@ -158,7 +162,7 @@ impl Bsdf {
 pub fn cosine_hemisphere(u1: f64, u2: f64) -> Vec3 {
     let r = u1.sqrt();
     let phi = 2.0 * PI * u2;
-    Vec3::new(r * phi.cos(), r * phi.sin(), (1.0 - u1).max(0.0).sqrt())
+    Vec3::new(r * phi.det_cos(), r * phi.det_sin(), (1.0 - u1).max(0.0).sqrt())
 }
 
 /// A GGX visible normal for view `v` (local frame, isotropic alpha): Heitz 2018, listing 1.
@@ -169,9 +173,9 @@ pub fn sample_vndf(v: Vec3, alpha: f64, u1: f64, u2: f64) -> Vec3 {
     let t2 = vh.cross(t1);
     let r = u1.sqrt();
     let phi = 2.0 * PI * u2;
-    let p1 = r * phi.cos();
+    let p1 = r * phi.det_cos();
     let s = 0.5 * (1.0 + vh.z);
-    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * r * phi.sin();
+    let p2 = (1.0 - s) * (1.0 - p1 * p1).max(0.0).sqrt() + s * r * phi.det_sin();
     let nh = t1 * p1 + t2 * p2 + vh * (1.0 - p1 * p1 - p2 * p2).max(0.0).sqrt();
     Vec3::new(alpha * nh.x, alpha * nh.y, nh.z.max(0.0)).normalized().unwrap_or(Vec3::Z)
 }
@@ -187,10 +191,10 @@ mod tests {
     }
 
     fn dir(theta: f64, phi: f64) -> Vec3 {
-        Vec3::new(theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos())
+        Vec3::new(theta.det_sin() * phi.det_cos(), theta.det_sin() * phi.det_sin(), theta.det_cos())
     }
 
-    const CASES: [(f32, f32, f32, f32); 8] = [
+    const CASES: [(f32, f32, f32, f32); 9] = [
         (1.0, 0.0, 1.0, 1.5),
         (0.8, 0.0, 0.5, 1.5),
         (0.8, 0.0, 0.2, 3.0),
@@ -199,6 +203,7 @@ mod tests {
         (0.5, 0.5, 0.5, 1.5),
         (0.3, 0.0, 0.045, 1.5),
         (1.0, 0.0, 1.0, 1.0),
+        (0.6, 0.5, 0.8, 1.0),
     ];
 
     #[test]
@@ -235,7 +240,7 @@ mod tests {
                     for j in 0..np {
                         let phi = 2.0 * PI * (j as f64 + 0.5) / np as f64;
                         let s = (1.0 - mu * mu).sqrt();
-                        integral += bsdf.pdf(wo, Vec3::new(s * phi.cos(), s * phi.sin(), mu));
+                        integral += bsdf.pdf(wo, Vec3::new(s * phi.det_cos(), s * phi.det_sin(), mu));
                     }
                 }
                 integral *= 2.0 * PI / (nt * np) as f64;
@@ -278,7 +283,7 @@ mod tests {
                     for j in 0..np {
                         let phi = 2.0 * PI * (j as f64 + 0.5) / np as f64;
                         let s = (1.0 - mu * mu).sqrt();
-                        q += bsdf.eval(wo, Vec3::new(s * phi.cos(), s * phi.sin(), mu)) * mu;
+                        q += bsdf.eval(wo, Vec3::new(s * phi.det_cos(), s * phi.det_sin(), mu)) * mu;
                     }
                 }
                 q = q * (2.0 * PI / (nt * np) as f64);

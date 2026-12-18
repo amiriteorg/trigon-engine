@@ -91,7 +91,7 @@ jobs:
     name: Select the rig areas
     # Draft pull requests run no CI, as in ci.yml.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     # The checkout fetches history without file contents (below), so this takes well under a minute.
     timeout-minutes: 10
     # actions: read lets a push to main see whether a batch run already tested its commit.
@@ -197,8 +197,8 @@ jobs:
     # Explicit results, not an implicit success(): called from ci.yml, the caller's skipped `needs`
     # (its pull request gate jobs, on a merge group) must not skip the rig.
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.build == 'true' }}
-    runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 60
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     # actions: read lets the result-number check download main's recorded results (another run's
     # artifacts); nothing else here uses it.
     permissions:
@@ -234,6 +234,7 @@ jobs:
       # mount a clone and never write back.
       - name: Mount the compiler cache
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
         continue-on-error: true
         with:
           key: ${{ github.repository }}-sccache-kernel-rig
@@ -243,6 +244,7 @@ jobs:
       # tree, so Cargo rebuilds only those crates and what depends on them.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
         continue-on-error: true
         with:
           key: ${{ github.repository }}-${{ env.WARM_TARGET }}-kernel-rig
@@ -416,8 +418,8 @@ jobs:
     name: Kernel rig (${{ matrix.group.name }})
     needs: [plan, build]
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build.result == 'success' && needs.plan.outputs.shards != '[]' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 30
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-4vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -495,7 +497,7 @@ jobs:
     name: kernel-rig
     needs: [plan, build, shard]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       # A skipped build or shard counts as passed only when the plan selected none.
       - name: Every selected job passed
