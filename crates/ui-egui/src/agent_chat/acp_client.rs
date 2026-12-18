@@ -244,7 +244,7 @@ impl AcpBackend {
                             && let Some(tools) = self.tools.clone()
                         {
                             let id = format!("{}:{:x}", acp::BRIDGE_NAME, crate::now_ms() as u64);
-                            self.acp_tools = Some(super::in_app::AcpTools::start(tools, self.wake.clone(), id));
+                            self.acp_tools = super::in_app::AcpTools::start(tools, self.wake.clone(), id);
                         }
                         if self.remote.is_some() {
                             // Whether the design tools reach it: only over the connection itself.

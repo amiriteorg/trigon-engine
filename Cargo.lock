@@ -7206,6 +7206,7 @@ name = "solidcraft-testkit"
 version = "0.63.0"
 dependencies = [
  "rustix 1.1.6",
+ "solidcraft-mcp",
 ]
 
 [[package]]
@@ -7263,8 +7264,9 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
- "solidcraft-mcp",
+ "solidcraft-mcp-server",
  "solidcraft-space-mouse",
+ "solidcraft-testkit",
  "solidcraft-theme",
  "solidcraft-ui-intent",
  "solidcraft-ui-kit",

@@ -12460,8 +12460,9 @@ fn a_remote_agent_that_goes_away_or_a_bad_url_ends_cleanly() {
 /// `execute` lands in the open design.
 #[test]
 fn in_app_tools_reach_the_design_through_the_gate() {
+    install_in_app_server(solidcraft_testkit::in_app_server);
     let (mut app, tx) = app_in_a_turn();
-    let mut mcp = in_app::start(tx, std::sync::Arc::new(|| {}));
+    let mut mcp = in_app::start(tx, std::sync::Arc::new(|| {})).unwrap();
     let ask = |app: &mut SolveApp, id: u64, method: &str, params: Value| -> Value {
         mcp.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         for _ in 0..500 {
@@ -12499,6 +12500,7 @@ fn in_app_tools_reach_the_design_through_the_gate() {
 /// request's result, and a message for a server SolidCraft didn't offer is refused.
 #[test]
 fn a_remote_agent_uses_the_design_tools_over_the_acp_connection() {
+    install_in_app_server(solidcraft_testkit::in_app_server);
     use tungstenite::Message;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

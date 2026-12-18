@@ -40,6 +40,8 @@ pub mod gate;
 mod hole_review;
 #[cfg(not(target_arch = "wasm32"))]
 mod in_app;
+#[cfg(not(target_arch = "wasm32"))]
+pub use in_app::install_in_app_server;
 mod markdown;
 mod markdown_view;
 pub(crate) mod overview;
