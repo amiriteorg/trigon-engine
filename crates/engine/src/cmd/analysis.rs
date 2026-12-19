@@ -17,8 +17,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("analysis.static_stress
      loads: [{faces: [[x,y,z]…], force?: [fx,fy,fz] N (the total, spread over the faces by area), pressure?: MPa (into the faces)}]; \
      material?: a built-in material (default: the body's; Oak and the default material have no elastic data); youngs_modulus_mpa?, \
      poisson_ratio?, yield_mpa?: override the material's; mesh_size?: mm (default: a fifteenth of the body's size or three quarters of its walls' thickness, whichever is smaller, at least 0.5; a coarser one is answered with a warning); refine?: \
-     true (three meshes, each finer by 1.5: the convergence order of each result); budget_s?: seconds (default 600) → max_von_mises_mpa, \
-     max_displacement_mm, yield_mpa and safety_factor (yield / max_von_mises) when the yield is known, applied_n and reaction_n (they \
+     true (three meshes, each finer by 1.5: the convergence order of each result); budget_s?: seconds (default 600); exclude?: [{at: [x,y,z], \
+     radius_mm}…] zones left out of peak_outside (where a support or a load meets the part) → max_von_mises_mpa, surface_peak {von_mises_mpa, at} \
+     (the largest von Mises on the surface and where), peak_outside {von_mises_mpa, at, excluded, points} with exclude (the largest outside \
+     every zone; at null when every surface point is in one), max_displacement_mm, yield_mpa and safety_factor (yield / max_von_mises) when the yield is known, applied_n and reaction_n (they \
      balance), material {name, youngs_modulus_mpa, poisson_ratio}, mesh {size_mm, nodes, tetrahedra}, runs (every mesh), convergence_order?, \
      solver, mesher. Linear and small-strain: past yield the stress is not the part's. Needs SOLIDCRAFT_NIGHTFALL (Nightfall's nf), desktop only",
 )];
@@ -71,6 +73,71 @@ fn points(cmd: &str, v: Option<&Value>, what: &str) -> Result<Vec<[f64; 3]>> {
         .collect()
 }
 
+/// Zones left out of `peak_outside`: `[{at: [x, y, z], radius_mm}, …]`, none when unset.
+fn zones(cmd: &str, p: &Value) -> Result<Vec<([f64; 3], f64)>> {
+    let Some(v) = p.get("exclude") else { return Ok(Vec::new()) };
+    let list = v.as_array().ok_or_else(|| bad(cmd, "`exclude` must be [{at: [x,y,z], radius_mm}, …]"))?;
+    if list.len() > MAX_POINTS {
+        return Err(bad(cmd, format!("`exclude` takes at most {MAX_POINTS} zones")));
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, z)| {
+            let at = z.get("at").and_then(crate::params::vec3).filter(|v| v.is_finite());
+            let r = z.get("radius_mm").and_then(Value::as_f64).filter(|r| r.is_finite() && *r > 0.0);
+            match (at, r) {
+                (Some(a), Some(r)) => Ok(([a.x, a.y, a.z], r)),
+                _ => Err(bad(cmd, format!("`exclude[{i}]` needs at: [x, y, z] (mm) and a positive radius_mm"))),
+            }
+        })
+        .collect()
+}
+
+/// Where the surface field (Nightfall's `--field`: `points` as x, y, z triples, `von_mises` one per
+/// point) peaks: `surface_peak` over every point and, with `zones`, `peak_outside` over the points
+/// outside all of them. Singular stresses sit where a held face meets a free one, and under a
+/// load spread over a face; leaving those places out reads the part's own stress.
+fn hotspots(field: &Value, zones: &[([f64; 3], f64)]) -> Option<Value> {
+    let points = field.get("points")?.as_array()?;
+    let stress = field.get("von_mises")?.as_array()?;
+    if points.len() != 3 * stress.len() || stress.is_empty() {
+        return None;
+    }
+    let at = |i: usize| -> Option<[f64; 3]> { Some([points[3 * i].as_f64()?, points[3 * i + 1].as_f64()?, points[3 * i + 2].as_f64()?]) };
+    let inside = |q: [f64; 3]| {
+        zones.iter().any(|(c, r)| {
+            let d = [q[0] - c[0], q[1] - c[1], q[2] - c[2]];
+            d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= r * r
+        })
+    };
+    let (mut peak, mut outside, mut excluded) = (None::<(f64, [f64; 3])>, None::<(f64, [f64; 3])>, 0usize);
+    for (i, v) in stress.iter().enumerate() {
+        let (Some(v), Some(q)) = (v.as_f64(), at(i)) else { return None };
+        if !v.is_finite() {
+            continue;
+        }
+        if peak.is_none_or(|(m, _)| v > m) {
+            peak = Some((v, q));
+        }
+        if inside(q) {
+            excluded += 1;
+        } else if outside.is_none_or(|(m, _)| v > m) {
+            outside = Some((v, q));
+        }
+    }
+    let (v, q) = peak?;
+    let mut out = json!({"surface_peak": {"von_mises_mpa": v, "at": q}});
+    if !zones.is_empty() {
+        out["peak_outside"] = json!({
+            "von_mises_mpa": outside.map(|(v, _)| v),
+            "at": outside.map(|(_, q)| q),
+            "excluded": excluded,
+            "points": stress.len(),
+        });
+    }
+    Some(out)
+}
+
 /// The study object `nf study solve` takes: supports and loads by face points.
 fn study_spec(cmd: &str, p: &Value, e: f64, nu: f64, size: f64) -> Result<Value> {
     let mut boundaries = vec![json!({"type": "fixed", "faces": {"points": points(cmd, p.get("fixed"), "fixed")?}})];
@@ -106,7 +173,7 @@ mod native {
 
     use serde_json::{Value, json};
 
-    use super::{ELASTIC, NF, study_spec};
+    use super::{ELASTIC, NF, hotspots, study_spec, zones};
     use crate::params::{bad, bool_, num, str_};
     use crate::{Result, Session};
 
@@ -153,13 +220,14 @@ mod native {
         };
         let coarse = size > 1.5 * fine;
         let spec = study_spec(cmd, p, e, nu, size)?;
+        let zones = zones(cmd, p)?;
         let budget = Duration::from_secs_f64(num(p, "budget_s").filter(|b| *b > 0.0 && b.is_finite()).unwrap_or(600.0).min(86_400.0));
         let step = solidcraft_kernel::step_export(&[&body.body], "SolidCraft").map_err(|e| bad(cmd, format!("STEP export: {e}")))?;
 
         let dir = scratch(cmd)?;
         let result = solve(cmd, &nf, &dir, &step, &spec, size, bool_(p, "refine").unwrap_or(false), budget);
         let _ = std::fs::remove_dir_all(&dir);
-        let out = result?;
+        let (out, field) = result?;
 
         let q = &out["quantities"];
         let (stress, displacement) = (q["max_von_mises"].as_f64().unwrap_or(f64::NAN), q["max_displacement"].as_f64().unwrap_or(f64::NAN));
@@ -188,6 +256,13 @@ mod native {
                 fine / 0.75
             ));
         }
+        if let Some(spots) = field.as_ref().and_then(|f| hotspots(f, &zones)).and_then(|v| v.as_object().cloned()) {
+            for (k, v) in spots {
+                reply[k] = v;
+            }
+        } else if !zones.is_empty() {
+            return Err(bad(cmd, "the solver wrote no stress field, so the peak outside `exclude` is unknown"));
+        }
         if let Some(order) = out.get("convergence_order") {
             reply["convergence_order"] = order.clone();
         }
@@ -211,7 +286,8 @@ mod native {
         Err(bad(cmd, "temporary folder: no free name"))
     }
 
-    /// Writes the part and the study, runs `nf study solve` within `budget` and reads its answer.
+    /// Writes the part and the study, runs `nf study solve` within `budget` and reads its answer
+    /// and the surface field of its last run (`--field`), when it wrote one.
     #[allow(clippy::too_many_arguments)]
     fn solve(
         cmd: &str,
@@ -222,13 +298,13 @@ mod native {
         size: f64,
         refine: bool,
         budget: Duration,
-    ) -> Result<Value> {
-        let (part, study) = (dir.join("part.step"), dir.join("study.json"));
+    ) -> Result<(Value, Option<Value>)> {
+        let (part, study, field) = (dir.join("part.step"), dir.join("study.json"), dir.join("field.json"));
         std::fs::write(&part, step)
             .and_then(|()| std::fs::write(&study, spec.to_string()))
             .map_err(|e| bad(cmd, format!("writing the study: {e}")))?;
         let mut command = std::process::Command::new(nf);
-        command.arg("study").arg("solve").arg(&part).arg(&study);
+        command.arg("study").arg("solve").arg(&part).arg(&study).arg("--field").arg(&field);
         if refine {
             command.arg("--refine").arg(format!("{},{},{}", size, size / 1.5, size / 2.25));
         }
@@ -282,7 +358,8 @@ mod native {
                 .collect();
             return Err(bad(cmd, why.join("; ")));
         }
-        Ok(out)
+        let field = std::fs::read(&field).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        Ok((out, field))
     }
 
     /// `0/faces/points/2` → `fixed[2]`, `3/faces/points/0` → `loads[2].faces[0]` (the study's

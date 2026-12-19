@@ -79,6 +79,61 @@ fn a_cantilever_bends_as_beam_theory_says() {
     let sf = r["safety_factor"].as_f64().unwrap();
     assert!((sf - 276.0 / stress).abs() < 1e-9, "{sf}");
     assert_eq!(r["material"]["name"], "Aluminum");
+    // The surface peaks at the clamped root, where the held face meets the free ones.
+    let root = r["surface_peak"]["at"][0].as_f64().unwrap();
+    assert!(root < 10.0, "{r}");
+}
+
+/// Leaving out the clamped root reads the beam's own bending stress: M c / I, 12 MPa at 20 mm
+/// from the root falling to 0 at the tip, so the peak outside a 20 mm zone is near 10.8 MPa.
+#[test]
+fn the_peak_outside_the_held_end_is_the_beams_bending_stress() {
+    if !nightfall() {
+        return;
+    }
+    let mut s = cantilever();
+    let mut p = tip_load();
+    p["exclude"] = json!([{"at": [0, 5, 5], "radius_mm": 20}]);
+    let r = s.execute("analysis.static_stress", &p).unwrap();
+    let outside = &r["peak_outside"];
+    let v = outside["von_mises_mpa"].as_f64().unwrap();
+    assert!((v - 10.8).abs() < 0.15 * 10.8, "{r}");
+    assert!(outside["at"][0].as_f64().unwrap() >= 15.0, "{r}");
+    assert!(v <= r["surface_peak"]["von_mises_mpa"].as_f64().unwrap());
+    assert!(outside["excluded"].as_u64().unwrap() > 0 && outside["excluded"].as_u64() < outside["points"].as_u64(), "{r}");
+}
+
+/// The field's peak, and the peak outside the zones, without a solver.
+#[test]
+fn hotspots_find_the_peak_and_the_peak_outside_the_zones() {
+    let field = json!({
+        "points": [0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 20.0, 0.0, 0.0, 30.0, 0.0, 0.0],
+        "von_mises": [50.0, 8.0, 12.0, 3.0],
+    });
+    let all = super::hotspots(&field, &[]).unwrap();
+    assert_eq!(all, json!({"surface_peak": {"von_mises_mpa": 50.0, "at": [0.0, 0.0, 0.0]}}));
+    let r = super::hotspots(&field, &[([0.0, 0.0, 0.0], 5.0)]).unwrap();
+    assert_eq!(r["peak_outside"], json!({"von_mises_mpa": 12.0, "at": [20.0, 0.0, 0.0], "excluded": 1, "points": 4}));
+    let none = super::hotspots(&field, &[([15.0, 0.0, 0.0], 100.0)]).unwrap();
+    assert_eq!(none["peak_outside"], json!({"von_mises_mpa": null, "at": null, "excluded": 4, "points": 4}));
+    // A field that doesn't add up is no answer.
+    assert!(super::hotspots(&json!({"points": [0.0, 0.0], "von_mises": [1.0]}), &[]).is_none());
+}
+
+#[test]
+fn exclusion_zones_are_checked_without_a_solver() {
+    let cmd = "analysis.static_stress";
+    assert!(super::zones(cmd, &json!({})).unwrap().is_empty());
+    assert_eq!(super::zones(cmd, &json!({"exclude": [{"at": [1, 2, 3], "radius_mm": 4}]})).unwrap(), vec![([1.0, 2.0, 3.0], 4.0)]);
+    for bad in [
+        json!({"exclude": {}}),
+        json!({"exclude": [{"at": [1, 2, 3]}]}),
+        json!({"exclude": [{"at": [1, 2], "radius_mm": 1}]}),
+        json!({"exclude": [{"at": [1, 2, 3], "radius_mm": -1}]}),
+    ] {
+        let e = super::zones(cmd, &bad).unwrap_err().to_string();
+        assert!(e.contains("exclude"), "{bad}: {e}");
+    }
 }
 
 #[test]
