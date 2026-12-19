@@ -194,6 +194,79 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
     }
 }
 
+/// A pair of rounds at the tip of a knife edge has no wedge for a two-edge
+/// corner. Let each round trim the other in turn (SolidCore's
+/// `fillet_rounds_meeting_at_a_knife_edge`). If the first round has already
+/// been made, its end curve is taken up by the second round.
+pub(crate) fn cusp_groups(body: &Body, edges: &[usize], sizes: &[f64]) -> Option<Vec<Vec<usize>>> {
+    // Several picks can name the same edge, including a point on a previous
+    // end curve picked back on the original body.
+    let (&a, &r) = (edges.first()?, sizes.first()?);
+    let (other, &b) = edges.iter().enumerate().find(|&(_, &e)| e != a)?;
+    if sizes.iter().any(|&s| s != r) || edges.iter().any(|&e| e != a && e != b) {
+        return None;
+    }
+    let rec = body.record();
+    let ends = rec.edges.get(a)?.vertices;
+    if !rec.edges.get(b)?.vertices.iter().any(|v| ends.contains(v)) {
+        return None;
+    }
+    if cusp(body, a, b)? {
+        return Some(vec![vec![0], vec![other]]);
+    }
+    let rounds = body.rounds.as_deref()?;
+    let history = body.history()?;
+    if cusp_end(rounds, history, a, r, b) == Some(true) {
+        Some(vec![vec![other]])
+    } else if cusp_end(rounds, history, b, r, a) == Some(true) {
+        Some(vec![vec![0]])
+    } else {
+        None
+    }
+}
+
+fn cusp(body: &Body, a: usize, b: usize) -> Option<bool> {
+    let base = body.record();
+    let first = base.edges.get(a)?;
+    let second = base.edges.get(b)?;
+    if a == b || !first.uses.iter().any(|u| second.uses.iter().any(|v| u.face == v.face)) {
+        return Some(false);
+    }
+    let Some(v) = first.vertices.into_iter().find(|&v| {
+        let directions = crate::blend::leaving(base, a, v).zip(crate::blend::leaving(base, b, v));
+        directions.is_some_and(|(a, b)| cad_geom::vector::dot(a.into(), b.into()) >= 1.0 - f64::EPSILON)
+    }) else {
+        return Some(false);
+    };
+    // A mixed (convex/concave) cusp has its own roll-over construction.
+    let faces = crate::blend::Faces::of(body).ok()?;
+    Some(crate::blend::convex_at(&faces, a, v)? && crate::blend::convex_at(&faces, b, v)?)
+}
+
+/// At a cusp the two original edges leave the vertex in the same direction. Rounding
+/// one cuts its end curve into the other's side face. A chain from the other edge onto
+/// that curve at the same radius completes the mitre: the curve is consumed, not a
+/// third edge for a stationary ball to roll along. A rail on a support is not an end.
+fn cusp_end(r: &Rounds, h: &History, end: usize, radius: f64, next: usize) -> Option<bool> {
+    let edge = edge_origin(h, next)?;
+    let [a, b] = h.edges.get(end)?.faces.as_slice() else { return None };
+    let origins = |f| h.faces.get(f).map(|p: &FaceProv| p.origins.as_slice());
+    let (old, side) = match (origins(*a)?, origins(*b)?) {
+        ([FaceOrigin::Edge { operand: 0, edge }], [FaceOrigin::Face { operand: 0, face }])
+        | ([FaceOrigin::Face { operand: 0, face }], [FaceOrigin::Edge { operand: 0, edge }]) => (*edge, *face),
+        _ => return None,
+    };
+    if !r.edges.contains(&(old, radius)) {
+        return None;
+    }
+    let base = r.before.record();
+    let on_side = |e: usize| base.edges.get(e).is_some_and(|e| e.uses.iter().any(|u| u.face as usize == side));
+    if on_side(old) || !on_side(edge) {
+        return None;
+    }
+    cusp(&r.before, old, edge)
+}
+
 /// The later rounds of `picked` (the body's edges, `sizes` their radii, as the blend resolved
 /// them) when one of them reaches a corner where rounds that made the body meet: the blend to
 /// make in their place, and the new edges (in the body's edge order, with their radii) the
@@ -622,11 +695,27 @@ mod tests {
         // using the reported picks, with and without the open cavity visible in the screenshot.
         let picks = [Vec3::new(-5.0, 87.2, 12.5), Vec3::new(-4.283446394180081, 86.48344639418008, -1.5001085324947512)];
         for (base, want) in [(b.clone(), solid), (crate::shell(&b, &[Vec3::new(15.0, 47.2, 25.0)], 1.0).unwrap(), solid - cavity)] {
-            // Each fillet with its tangent chain, as the Fillet feature asks for it by default
-            // (tangent propagation).
+            // With propagation the end arcs carry the chain onto all four uprights.
+            // Each extra upright removes the same quarter-square spandrel above r
+            // and its integral over the sphere octant below r.
+            let mut propagated = base.clone();
+            for edge in bottom {
+                propagated = fillet(&propagated, &crate::tangent_chain(&propagated, &[edge]).unwrap(), r).unwrap();
+            }
+            let all = want - 3.0 * spandrel * r * r * (h - r + 2.0 * r / 3.0);
+            assert!(propagated.validity().is_empty(), "{:?}", propagated.validity());
+            assert!((vol(&propagated) - all).abs() < 1e-6 * all, "{} vs {all}", vol(&propagated));
+
+            for x in [-4.9, 34.9] {
+                for y in [7.3, 87.1] {
+                    assert_eq!(propagated.classify_point(Vec3::new(x, y, 10.0)).unwrap(), crate::PointClass::Outside);
+                }
+            }
+
+            // Only explicit bottom picks leave the four mitres and the uprights sharp.
             let mut rounded = base;
             for edge in bottom {
-                rounded = fillet(&rounded, &crate::tangent_chain(&rounded, &[edge]).unwrap(), 2.0).unwrap();
+                rounded = fillet(&rounded, &[edge], r).unwrap();
             }
             for selection in [&picks[..1], &picks[..], &[picks[1], picks[0]][..]] {
                 let result = fillet(&rounded, &crate::tangent_chain(&rounded, selection).unwrap(), 2.0).unwrap();

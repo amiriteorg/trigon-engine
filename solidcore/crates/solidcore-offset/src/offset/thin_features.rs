@@ -288,7 +288,11 @@ fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId,
 /// Face `f`'s cylinder, as its origin, unit axis and radius, where `f` lies on a cylinder with
 /// the material inside it (a boss's side: its outward normal points away from the axis);
 /// `None` for any other face, a hole's side among them.
-fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+pub(in crate::offset) fn boss_cylinder(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+) -> Result<Option<(Point3, Vec3, f64)>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::nurbs::knots::Side;
     let Some(surface) = b.face(f)?.surface.as_ref() else {
