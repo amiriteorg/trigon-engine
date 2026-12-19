@@ -87,10 +87,9 @@ fn a_cantilever_bends_as_beam_theory_says() {
 /// Leaving out the clamped root reads the beam's own bending stress: M c / I, 12 MPa at 20 mm
 /// from the root falling to 0 at the tip, so the peak outside a 20 mm zone is near 10.8 MPa.
 #[test]
+#[ignore = "needs Nightfall's nf: set SOLIDCRAFT_NIGHTFALL and run with --ignored"]
 fn the_peak_outside_the_held_end_is_the_beams_bending_stress() {
-    if !nightfall() {
-        return;
-    }
+    assert!(nightfall(), "SOLIDCRAFT_NIGHTFALL must name Nightfall's nf for this test");
     let mut s = cantilever();
     let mut p = tip_load();
     p["exclude"] = json!([{"at": [0, 5, 5], "radius_mm": 20}]);
