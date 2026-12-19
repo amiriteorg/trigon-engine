@@ -462,6 +462,19 @@ struct Placed {
 /// `None` when a body in it can't be measured, or measures inside out.
 type Weighed = Option<(f64, usize)>;
 
+/// The component of each suppressed feature before the marker, including those in linked designs.
+/// A link brings in its parts without their timelines, so it records these ids when it reads the
+/// design. As with local parts, only a leaf without bodies is switched off in the bill of materials.
+pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ {
+    let own = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component);
+    let linked = doc
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
+    own.chain(linked)
+}
+
 impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
     pub fn new(doc: &'a Document, state: &'a ModelState) -> Tree<'a> {
@@ -481,7 +494,7 @@ impl<'a> Tree<'a> {
         for (body, owner) in state.bodies.iter().zip(doc.model_body_components(state)) {
             bodies.entry(owner).or_default().push(body);
         }
-        let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
+        let suppressing = suppressing_components(doc).collect();
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
         Tree {
