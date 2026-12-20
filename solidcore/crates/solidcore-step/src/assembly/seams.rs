@@ -1794,8 +1794,9 @@ impl Assembly<'_> {
     /// its x axis through the loop's first vertex: the loop then runs once round the axis the
     /// way u falls, so the face covers the lower pole, and gets its seam to it as a cap bounded
     /// by one circle does ([`Self::add_seams`]). Returns whether it was completed. A face with a
-    /// vertex loop among its bounds is [`Self::complete_sphere_round_holes`]'s: the vertex says
-    /// which side of its loops the face is, so no neighbour has to.
+    /// vertex loop among its bounds, or with more than one loop, is
+    /// [`Self::complete_sphere_round_holes`]'s: the vertex, or the loops all running clockwise,
+    /// say which side of its loops the face is, so no neighbour has to.
     fn complete_sphere_outside(
         &mut self,
         fi: usize,
@@ -1805,7 +1806,7 @@ impl Assembly<'_> {
         sides: &HashMap<usize, bool>,
     ) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
-        if face.loops.iter().any(|l| matches!(l, Bound::Vertex(_))) {
+        if face.loops.len() > 1 || face.loops.iter().any(|l| matches!(l, Bound::Vertex(_))) {
             return self.complete_sphere_round_holes(fi, frame, radius);
         }
         let [Bound::Edges(l)] = face.loops.as_slice() else { return Ok(false) };
@@ -1901,6 +1902,14 @@ impl Assembly<'_> {
     /// loop one hole was read as it, the face turned over and the other holes run backwards (a
     /// refused shell, or the patch inside the one hole for the face).
     ///
+    /// A face bounded by two or more such loops and no vertex loop is the same: Onshape writes a
+    /// ball cut on two sides so (RobStride 00's bearing balls, each cut flat by its two races).
+    /// Every loop encloses a patch clear of the poles, and runs clockwise round it, so the face
+    /// is outside every patch and holds both poles, as a vertex loop there would say; the seam's
+    /// ends get vertices of their own. One loop alone says nothing of its way round (a cap whose
+    /// loop the file has backwards reads the same): that face is
+    /// [`Self::complete_sphere_outside`]'s, which asks its neighbours.
+    ///
     /// The face gets the sphere's own seam as its outer bound: the meridian from pole to pole,
     /// out and back, through the pole's vertex ([`Assembly::whole_sphere`]), and the vertex
     /// loops leave it. The seam stays where the file's frame has it when no loop reaches that
@@ -1941,7 +1950,8 @@ impl Assembly<'_> {
                 Bound::Edges(es) => loops.push(es.clone()),
             }
         }
-        if at.is_empty() || loops.is_empty() {
+        // A vertex loop at a pole, or two loops or more, all holes, say the face holds the poles.
+        if loops.is_empty() || (at.is_empty() && loops.len() < 2) {
             return Ok(false);
         }
         // Every loop is a hole: it encloses a patch, clockwise about the outward normal.

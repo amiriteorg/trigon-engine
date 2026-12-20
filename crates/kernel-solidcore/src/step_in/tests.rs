@@ -1056,6 +1056,11 @@ impl PoleLoopBall {
         let bound = w.add(format!("FACE_BOUND('',#{l},.T.)"));
         Self { w, centre, radius, bounds: vec![bound], faces: Vec::new() }
     }
+    /// The same ball with no vertex loop: the sphere's face bounded by its holes' rims alone,
+    /// as Onshape writes a ball cut on two sides.
+    fn without_pole(centre: [f64; 3], radius: f64) -> Self {
+        Self { w: Entities::default(), centre, radius, bounds: Vec::new(), faces: Vec::new() }
+    }
     /// A closed circle of `r` about `o`, round `z` from `x`, on one vertex.
     fn circle(&mut self, o: [f64; 3], z: [f64; 3], x: [f64; 3], r: f64) -> (usize, usize) {
         let v = self.w.vertex([o[0] + r * x[0], o[1] + r * x[1], o[2] + r * x[2]]);
@@ -1114,10 +1119,17 @@ impl PoleLoopBall {
     /// the normal out of the solid (the rim's, on the sphere, about +y: clockwise about the
     /// sphere's outward normal there).
     fn square_pocket(&mut self, half: f64, floor: f64) {
+        self.square_pocket_on(half, floor, -1.0);
+    }
+    /// [`Self::square_pocket`] about the −y axis (`side` −1) or the +y axis (`side` 1).
+    fn square_pocket_on(&mut self, half: f64, floor: f64, side: f64) {
         let s = (self.radius * self.radius - 2.0 * half * half).sqrt();
         let corners = [[1.0, 1.0], [1.0, -1.0], [-1.0, -1.0], [-1.0, 1.0]];
-        let points: Vec<[f64; 3]> =
-            corners.iter().map(|c| [half * c[0], -s, half * c[1]]).chain(corners.iter().map(|c| [half * c[0], -floor, half * c[1]])).collect();
+        let points: Vec<[f64; 3]> = corners
+            .iter()
+            .map(|c| [half * c[0], side * s, half * c[1]])
+            .chain(corners.iter().map(|c| [half * c[0], side * floor, half * c[1]]))
+            .collect();
         let vertices: Vec<usize> = points.iter().map(|p| self.w.vertex(*p)).collect();
         let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -1172,7 +1184,7 @@ impl PoleLoopBall {
                 })
                 .collect()
         };
-        let rim = cycle([0, 1, 2, 3], [0.0, 1.0, 0.0]);
+        let rim = cycle([0, 1, 2, 3], [0.0, -side, 0.0]);
         let rim = self.bound(&rim, true);
         self.bounds.push(rim);
         // The floor faces the opening, and each wall the pocket's axis.
@@ -1184,7 +1196,7 @@ impl PoleLoopBall {
             let face = ball.w.add(format!("ADVANCED_FACE('',(#{b}),#{plane},.T.)"));
             ball.faces.push(face);
         };
-        plane_face(self, [4, 5, 6, 7], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        plane_face(self, [4, 5, 6, 7], [0.0, side, 0.0], [1.0, 0.0, 0.0]);
         for k in 0..4 {
             let j = (k + 1) % 4;
             let middle = [0.5 * (points[k][0] + points[j][0]), 0.0, 0.5 * (points[k][2] + points[j][2])];
@@ -1298,6 +1310,90 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
     let volume = (ball.0 - 16.0 * (radius - 6.0), ball.0 - 16.0 * (s - 6.0));
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
     check("a square pocket along -y", file.file(), 6, true, (volume, area));
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A ball whose sphere is one face bounded by two or more holes' rims alone, with no seam edge
+/// and no vertex loop at a pole, as Onshape writes a ball cut on two sides (RobStride 00's
+/// bearing balls, each cut by its two races, every rim four arcs and two splines). No rim goes
+/// round the sphere's axis, so the face got no seam and one rim was taken for its outer loop:
+/// the face was turned over and the other rims turned back, the face half against its
+/// neighbours, and the solid was refused ("a shell with contradictory edge orientations") or
+/// came in as one pocket's patch (volume 28.3 for 4578.6). Every rim runs clockwise about the
+/// sphere's outward normal round a patch clear of the poles, so the face holds both poles and
+/// is the sphere less the patches, bounded outside by the sphere's seam, as with a pole's
+/// vertex loop ([`a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_whole`],
+/// whose volumes and areas these are, the square pockets' bounds taken twice). A hole right
+/// through, its two rims round one axis, is left as before: the sphere's axis is turned into the
+/// hole when the face is added, so both rims go round it and the face is a band.
+#[test]
+fn a_ball_with_holes_clear_of_its_poles_written_without_a_pole_imports_whole() {
+    use std::f64::consts::PI;
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let ball = (4.0 / 3.0 * PI * radius.det_powi(3), 4.0 * PI * radius * radius);
+    let through = (4.0 / 3.0 * PI * h.det_powi(3), 4.0 * PI * h * (radius + r));
+    let blind = |a: f64| {
+        let cap = radius - h;
+        (
+            ball.0 - PI * r * r * (h - a) - PI * cap * cap * (2.0 * radius + h) / 3.0,
+            ball.1 - 2.0 * PI * radius * cap + 2.0 * PI * r * (h - a) + PI * r * r,
+        )
+    };
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let slanted = unit([-1.0, 0.3, 0.4]);
+    let beside = unit([slanted[1], -slanted[0], 0.0]);
+    let (origin, far) = ([0.0; 3], [3000.0, -2000.0, 1000.0]);
+    let (y, z) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let exact = |(v, a): (f64, f64)| ((v * (1.0 - 1e-6), v * (1.0 + 1e-6)), (a * (1.0 - 1e-6), a * (1.0 + 1e-6)));
+    let both = (blind(6.0).0 + blind(5.0).0 - ball.0, blind(6.0).1 + blind(5.0).1 - ball.1);
+    let s = (radius * radius - 8.0).sqrt();
+    let pockets = (
+        (ball.0 - 32.0 * (radius - 6.0), ball.0 - 32.0 * (s - 6.0)),
+        (ball.1 - 32.0 * radius / s + 32.0 * (s - 6.0) + 32.0, ball.1 + 32.0 * (radius - 6.0)),
+    );
+    // Each case: the file, the faces it reads as, its volume and area as (least, most), and
+    // whether the sphere's face is completed.
+    let bored = |centre: [f64; 3], bores: &[([f64; 3], [f64; 3], Option<f64>)]| {
+        let mut file = PoleLoopBall::without_pole(centre, radius);
+        for &(d, x, floor) in bores {
+            file.bore(d, x, r, floor);
+        }
+        file.file()
+    };
+    let mut two_pockets = PoleLoopBall::without_pole(origin, radius);
+    two_pockets.square_pocket_on(2.0, 6.0, -1.0);
+    two_pockets.square_pocket_on(2.0, 6.0, 1.0);
+    let cases = vec![
+        ("two square pockets on opposite sides", two_pockets.file(), 11, pockets, true),
+        ("two blind holes", bored(origin, &[(y, z, Some(6.0)), (slanted, beside, Some(5.0))]), 5, exact(both), true),
+        ("two blind holes, far from the origin", bored(far, &[(y, z, Some(6.0)), (slanted, beside, Some(5.0))]), 5, exact(both), true),
+        ("a hole through along +y", bored(origin, &[(y, z, None)]), 2, exact(through), false),
+    ];
+    let mut failed = Vec::new();
+    for (case, text, faces, ((v0, v1), (a0, a1)), completed) in cases {
+        match step_import(&text) {
+            Err(e) => failed.push(format!("{case}: {e}")),
+            Ok(imp) => {
+                let body = imp.bodies.first();
+                let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+                let m = body.and_then(|b| measure(&b.body).ok());
+                let fits = m.as_ref().is_some_and(|m| m.faces == faces && v0 < m.volume && m.volume < v1 && a0 < m.area && m.area < a1);
+                let noted = imp.warnings.iter().any(|w| w.contains("the outside of their loops given the surface's seams"));
+                let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+                if !closed || !fits || noted != completed || !sound {
+                    failed.push(format!(
+                        "{case}: closed {closed}, completed {noted} for {completed}, {:?} against {faces} faces, volume {v0}..{v1}, area {a0}..{a1}: {:?}",
+                        m.map(|m| (m.faces, m.volume, m.area)),
+                        imp.warnings
+                    ));
+                }
+            }
+        }
+    }
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
