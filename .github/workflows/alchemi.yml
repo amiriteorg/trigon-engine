@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Compare the pull request with its merge base
-        uses: amiriteorg/alchemi/packages/alchemi-action@18a973be2d22a1201eae9fa9dd2dacc59e6d94ae
+        uses: amiriteorg/alchemi/packages/alchemi-action@381ee9cbe440c79f16db340e95afc2e91262cfeb
         with:
           # Static review includes about 246 MiB of Rust in each commit.
           large-snapshot: 'true'
