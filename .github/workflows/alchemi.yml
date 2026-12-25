@@ -24,7 +24,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
       - name: Compare the pull request with its merge base
-        uses: amiriteorg/alchemi/packages/alchemi-action@d8d46ec9ab3a0f4809480b992b6de64f11a2e8b4
+        uses: amiriteorg/alchemi/packages/alchemi-action@381ee9cbe440c79f16db340e95afc2e91262cfeb
         with:
           publish: 'false'
           paused: ${{ vars.ALCHEMI_PAUSED || 'false' }}
