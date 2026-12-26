@@ -250,7 +250,7 @@ impl Out {
                 let rows: Option<Vec<Vec<V3>>> = b
                     .control_points()
                     .iter()
-                    .map(|r| r.iter().map(|p| (p.w.abs() > 1e-300).then(|| [p.x / p.w, p.y / p.w, p.z / p.w])).collect())
+                    .map(|r| r.iter().map(|p| (p.w.abs() > 1e-300).then_some([p.x / p.w, p.y / p.w, p.z / p.w])).collect())
                     .collect();
                 (
                     rows?,
