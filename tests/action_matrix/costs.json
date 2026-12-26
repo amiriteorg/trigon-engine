@@ -105,7 +105,7 @@
   "oracle/81-fillet-spline-radius": {"secs": 71.1, "load": 0.0},
   "oracle/82-thin-extrude-frame": {"secs": 1.7, "load": 0.0},
   "oracle/83-boundary-loop-thicken": {"secs": 17.2, "load": 0.0},
-  "regressions/battery_case_pleats": {"secs": 13000.0, "load": 63.9},
+  "regressions/battery_case_pleats": {"secs": 19407.4, "load": 74.5},
   "regressions/blind_hole_in_long_d_profile": {"secs": 64.3, "load": 0.2},
   "regressions/chamfer_curved_holder_top_lip": {"secs": 470.5, "load": 33.6},
   "regressions/closed_sweep_torus_cut": {"secs": 113.3, "load": 2.7},
