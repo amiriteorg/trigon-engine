@@ -38,7 +38,7 @@ impl FrameRate {
 
     /// The averaged rate; `None` before the first frame was recorded and while the view is idle.
     pub fn fps(&self) -> Option<f64> {
-        (self.mean_dt > 0.0).then(|| 1.0 / self.mean_dt)
+        (self.mean_dt > 0.0).then_some(1.0 / self.mean_dt)
     }
 
     /// The readout's text: rate and the matching time per frame, or 0 while the view is idle.
