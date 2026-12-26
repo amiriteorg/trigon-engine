@@ -199,8 +199,8 @@ reuses a successful merge-queue run for the same commit, and runs only the repos
 when no code changed since the last push to `main` that passed; otherwise it runs the full
 suite. Doc tests, reference tests and the Windows jobs run on `main` and nightly only.
 
-**CI shards the tests.** One job builds them into a cargo-nextest archive; two shards run on
-pull requests and four during full validation. Every test runs in its own process: don't rely
+**CI shards the tests.** One job builds them into a cargo-nextest archive; six shards
+run it. Every test runs in its own process: don't rely
 on state left by another test.
 Pull requests skip a few heavy tests (one to twelve minutes each), which run in full validation
 (the merge queue, nightly, manual runs and pushes to `main` not already tested by the queue).

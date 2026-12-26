@@ -70,8 +70,8 @@ with doc tests alongside. Arguments after `--` go to each test binary, for examp
 
 ## CI sharding and heavy tests
 
-On GitHub, one job builds the tests into a [cargo-nextest](https://nexte.st/) archive and four
-jobs run a quarter of the tests each (two halves on a pull request; `--partition slice:N/4`,
+On GitHub, one job builds the tests into a [cargo-nextest](https://nexte.st/) archive and six
+jobs run a sixth of the tests each (`--partition slice:N/6`,
 settings in `.config/nextest.toml`), the slowest tests first; doc tests run in their own job.
 Pull requests skip a few heavy tests (each takes one to twelve minutes); they run on every push to
 `main`, nightly, and in `cargo xtask test`:
