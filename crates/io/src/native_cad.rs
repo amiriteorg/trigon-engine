@@ -44,7 +44,7 @@ pub fn native_cad_to_step(_bytes: &[u8], file: &str) -> Result<(String, Vec<Stri
 mod convert {
     use std::io::Cursor;
 
-    use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeMode, DecodePolicy, ResourceLimits, View};
+    use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodeMode, DecodePolicy, ResourceLimits, View};
     use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
     use cadmpeg_ir::codec::{DecodeFailure, DecodeOptions, DecodeResult};
     use cadmpeg_ir::validate::validate_neutral_for_decode;
@@ -93,7 +93,7 @@ mod convert {
         }
 
         // Decode in memory under the caps.
-        let options = DecodeOptions { container_only: false, policy };
+        let options = DecodeOptions { depth: DecodeDepth::Full, policy };
         let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| match e {
             DecodeFailure::Codec(e) => format!("{name}: could not read this {format} file: {e}"),
             other => format!("{name}: {other}"),
