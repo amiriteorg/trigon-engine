@@ -1,5 +1,5 @@
-//! The TypeScript runtime on targets QuickJS isn't built for (32-bit Windows and FreeBSD: rquickjs-sys
-//! has no bindings for them; see this crate's Cargo.toml). The profile is checked as everywhere, so a
+//! The TypeScript runtime on targets QuickJS isn't built for (32-bit Windows, FreeBSD and iOS:
+//! rquickjs-sys has no bindings for them; see this crate's Cargo.toml). The profile is checked as everywhere, so a
 //! host's mistake still shows; every run is refused with a message that says why.
 
 use super::strip::strip;
@@ -8,7 +8,7 @@ use crate::error::{ProfileError, ScriptError};
 use crate::{Outcome, Run};
 
 /// What a run says on these targets.
-pub const UNAVAILABLE: &str = "TypeScript scripts aren't available on this platform (32-bit Windows and FreeBSD builds have no script runtime); use the 64-bit Windows, macOS or Linux build";
+pub const UNAVAILABLE: &str = "TypeScript scripts aren't available on this platform (32-bit Windows, FreeBSD and iOS builds have no script runtime); use the 64-bit Windows, macOS or Linux build";
 
 /// A profile, checked, that refuses every run: there is no QuickJS on this target.
 pub struct TsRuntime {

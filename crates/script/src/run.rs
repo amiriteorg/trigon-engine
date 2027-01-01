@@ -35,7 +35,7 @@ pub struct Run {
     pub(crate) stop: Option<StopFn>,
     pub(crate) clock: Option<ClockFn>,
     // Read by the TypeScript runtime only, which some targets leave out (`ts/mod.rs`).
-    #[cfg_attr(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd"), allow(dead_code))]
+    #[cfg_attr(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd", target_os = "ios"), allow(dead_code))]
     pub(crate) failed_output: Option<Arc<Mutex<String>>>,
 }
 
