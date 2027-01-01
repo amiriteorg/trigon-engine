@@ -58,6 +58,16 @@ fn a_json_design_prints_as_saved() {
     assert_eq!(design_text(older.as_bytes()), text, "the layout of builds before #626");
 }
 
+/// A `.json` design saved with a UTF-8 byte order mark prints the same text as without it.
+#[test]
+fn a_json_design_with_a_byte_order_mark_prints_as_json() {
+    let doc = design();
+    let saved = write_design(&doc).unwrap();
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&saved);
+    assert_eq!(design_text(&with_bom), design_text(&saved));
+}
+
 /// A container prints its `container.json` on one line and its design laid out, then one line per
 /// other part with the part's size and SHA-256, read back from the file here.
 #[test]
@@ -88,7 +98,9 @@ fn a_container_prints_its_design_and_one_line_per_part() {
 fn a_preview_does_not_change_the_text() {
     let doc = design();
     let plain = write_design_container(&doc).unwrap();
-    let with = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![mesh()] })).unwrap();
+    let with =
+        write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![mesh()], ..Default::default() }))
+            .unwrap();
     assert!(PackageReader::new(std::io::Cursor::new(with.as_slice())).unwrap().has_part("cache/preview.bin"), "the preview is saved");
     assert_eq!(design_text(&with), design_text(&plain));
 }

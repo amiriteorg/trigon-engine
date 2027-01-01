@@ -6,8 +6,8 @@
 //! - Mandatory `Authorization: Bearer <token>` verified in constant time.
 //! - DNS rebinding protection: rejects non-loopback `Host` and `Origin` headers.
 //! - Bounded header and body sizes (16 MiB default), bounded concurrent connections and sessions.
-//! - Strict FIFO serialized dispatch to the single shared [`Server`], so multiple local MCP
-//!   clients share one warm backend session without data races or corruption.
+//! - FIFO dispatch on the calling thread. Clients share one warm server by default, or
+//!   each get their own server with [`Server::serve_http_sessions`].
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -16,7 +16,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -43,6 +43,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const STOP_POLL: Duration = Duration::from_millis(50);
 const ACCEPT_POLL: Duration = Duration::from_millis(5);
+const ACCEPT_ERROR_DELAY: Duration = Duration::from_millis(100);
+// Give idle connections time to release their file handles, but report a permanently broken
+// listener instead of retrying it forever.
+const MAX_ACCEPT_ERRORS: usize = 600;
 
 /// Type alias for an optional cryptographically random session ID generator.
 pub type SessionIdGenerator = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -66,6 +70,10 @@ pub struct HttpConfig {
     /// system's thread limit.
     #[cfg(test)]
     refuse_threads: Arc<AtomicBool>,
+    #[cfg(test)]
+    accept_errors: Arc<AtomicUsize>,
+    #[cfg(test)]
+    accept_error_delay: Duration,
 }
 
 impl fmt::Debug for HttpConfig {
@@ -92,6 +100,10 @@ impl HttpConfig {
             session_id_generator: None,
             #[cfg(test)]
             refuse_threads: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            accept_errors: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            accept_error_delay: ACCEPT_ERROR_DELAY,
         }
     }
 
@@ -298,8 +310,20 @@ fn fallback_session_id() -> Option<String> {
     Some(out)
 }
 
+struct SessionActivity {
+    last_used: Instant,
+    // Includes both jobs waiting behind another client and calls running on the dispatch thread.
+    pending: usize,
+}
+
+impl SessionActivity {
+    fn live(&self, now: Instant, idle: Duration) -> bool {
+        self.pending != 0 || now.saturating_duration_since(self.last_used) < idle
+    }
+}
+
 struct SessionStore {
-    sessions: HashMap<String, Instant>,
+    sessions: HashMap<String, SessionActivity>,
     max_sessions: usize,
     generator: Option<SessionIdGenerator>,
 }
@@ -317,8 +341,7 @@ impl SessionStore {
     /// clients had come and gone without a `DELETE`.
     fn create(&mut self) -> Option<String> {
         if self.sessions.len() >= self.max_sessions {
-            let now = Instant::now();
-            self.sessions.retain(|_, last_used| now.saturating_duration_since(*last_used) < SESSION_IDLE_TTL);
+            self.expire(SESSION_IDLE_TTL);
         }
         for _ in 0..8 {
             let candidate = match &self.generator {
@@ -330,21 +353,48 @@ impl SessionStore {
             }
             if !self.sessions.contains_key(&candidate) {
                 if self.sessions.len() >= self.max_sessions {
-                    let longest_unused = self.sessions.iter().min_by_key(|(_, last_used)| **last_used).map(|(id, _)| id.clone());
+                    let longest_unused = self.sessions.iter().min_by_key(|(_, activity)| activity.last_used).map(|(id, _)| id.clone());
                     if let Some(id) = longest_unused {
                         self.sessions.remove(&id);
                     }
                 }
-                self.sessions.insert(candidate.clone(), Instant::now());
+                self.sessions.insert(candidate.clone(), SessionActivity { last_used: Instant::now(), pending: 0 });
                 return Some(candidate);
             }
         }
         None
     }
 
+    fn expire(&mut self, idle: Duration) {
+        let now = Instant::now();
+        self.sessions.retain(|_, activity| activity.live(now, idle));
+    }
+
+    fn accepts(&self, id: &str, idle: Duration) -> bool {
+        self.sessions.get(id).is_some_and(|activity| activity.live(Instant::now(), idle))
+    }
+
+    fn reserve(&mut self, id: &str, idle: Duration) -> bool {
+        let Some(activity) = self.sessions.get_mut(id) else { return false };
+        if !activity.live(Instant::now(), idle) {
+            return false;
+        }
+        // Each connection can have at most one outstanding job.
+        activity.pending += 1;
+        true
+    }
+
+    fn finish(&mut self, id: &str) {
+        // DELETE can remove a session while a call is running. Never recreate it here.
+        if let Some(activity) = self.sessions.get_mut(id) {
+            activity.pending = activity.pending.saturating_sub(1);
+            activity.last_used = Instant::now();
+        }
+    }
+
     fn touch(&mut self, id: &str) -> bool {
-        if let Some(last_used) = self.sessions.get_mut(id) {
-            *last_used = Instant::now();
+        if let Some(activity) = self.sessions.get_mut(id) {
+            activity.last_used = Instant::now();
             true
         } else {
             false
@@ -367,12 +417,11 @@ impl ActiveStreams {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn insert(&self, stream: &TcpStream) -> u64 {
+    fn insert(&self, stream: &TcpStream) -> io::Result<u64> {
+        let cloned = stream.try_clone()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if let Ok(cloned) = stream.try_clone() {
-            self.lock().push((id, cloned));
-        }
-        id
+        self.lock().push((id, cloned));
+        Ok(id)
     }
 
     fn remove(&self, id: u64) {
@@ -404,21 +453,55 @@ struct HttpShared {
     max_connections: usize,
     shutdown: Arc<AtomicBool>,
     sessions: Mutex<SessionStore>,
+    design_idle: Option<Duration>,
     open_connections: AtomicUsize,
     active_streams: ActiveStreams,
     #[cfg(test)]
     refuse_threads: Arc<AtomicBool>,
+    #[cfg(test)]
+    accept_errors: Arc<AtomicUsize>,
+    #[cfg(test)]
+    accept_error_delay: Duration,
 }
 
 impl HttpShared {
     fn sessions(&self) -> MutexGuard<'_, SessionStore> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn accepts_session(&self, id: &str) -> bool {
+        let mut store = self.sessions();
+        // In separate-design mode only dispatch refreshes a session. A malformed request
+        // or a request between timer ticks must not keep an abandoned design alive.
+        match self.design_idle {
+            Some(idle) => store.accepts(id, idle),
+            None => store.touch(id),
+        }
+    }
 }
 
 struct DispatchJob {
+    session_id: Option<String>,
     value: Value,
-    reply_tx: mpsc::Sender<Option<Value>>,
+    reply_tx: mpsc::Sender<DispatchReply>,
+}
+
+enum DispatchReply {
+    Message(Option<Value>, Option<String>),
+    Missing,
+    Unavailable(&'static str),
+}
+
+// Only a successful initialize opens a session. The dispatch thread assigns the id before
+// replying, so that a new session's first tool call always finds the server that initialized it.
+fn initialized(shared: &HttpShared, reply: Option<Value>) -> DispatchReply {
+    if !reply.as_ref().is_some_and(|r| r.get("result").is_some()) {
+        return DispatchReply::Message(reply, None);
+    }
+    match shared.sessions().create() {
+        Some(id) => DispatchReply::Message(reply, Some(id)),
+        None => DispatchReply::Unavailable("could not create an MCP session ID"),
+    }
 }
 
 impl<T: Tools> Server<T> {
@@ -437,61 +520,200 @@ impl<T: Tools> Server<T> {
     /// server in strict FIFO order on the calling thread, so multiple clients share one warm
     /// backend without requiring `T: Send` and without corrupting shared state.
     pub fn serve_http_listener(&mut self, listener: TcpListener, config: HttpConfig) -> io::Result<()> {
-        config.validate()?;
-        let local_addr = listener.local_addr()?;
-        if !local_addr.ip().is_loopback() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to serve MCP HTTP on non-loopback address {local_addr}: only loopback addresses are permitted"),
-            ));
-        }
-        listener.set_nonblocking(true)?;
-
-        let shared = Arc::new(HttpShared {
-            token: config.token,
-            max_body: config.max_body,
-            max_connections: config.max_connections,
-            shutdown: config.shutdown,
-            sessions: Mutex::new(SessionStore::new(config.max_sessions, config.session_id_generator)),
-            open_connections: AtomicUsize::new(0),
-            active_streams: ActiveStreams::default(),
-            #[cfg(test)]
-            refuse_threads: config.refuse_threads,
-        });
-        let (work_tx, work_rx) = mpsc::channel::<DispatchJob>();
-
-        std::thread::scope(|scope| {
-            let accept_shared = Arc::clone(&shared);
-            let accept_tx = work_tx;
-            // With no thread to accept on there is nothing to serve: an error, not a panic (#26214).
-            start_thread(&shared, "mcp http accept", scope, move || {
-                accept_loop(listener, scope, &accept_shared, accept_tx);
-            })?;
-
-            for job in work_rx {
-                let reply = self.handle_value(job.value);
+        serve_listener(listener, config, None, |shared, jobs| {
+            for job in jobs {
+                if let Some(id) = &job.session_id {
+                    self.tools().set_session(id);
+                }
+                let value = self.handle_value(job.value);
+                let reply = match job.session_id {
+                    None => {
+                        let reply = initialized(shared, value);
+                        // Known to the tools before its client reads the id: what another client
+                        // does before this one's first call is news to it.
+                        if let DispatchReply::Message(_, Some(id)) = &reply {
+                            {
+                                let store = shared.sessions();
+                                self.tools().keep_sessions(&|id| store.sessions.contains_key(id));
+                            }
+                            self.tools().set_session(id);
+                        }
+                        reply
+                    }
+                    id => DispatchReply::Message(value, id),
+                };
                 let _ = job.reply_tx.send(reply);
             }
-            Ok(())
+        })
+    }
+
+    /// Give each initialized HTTP session its own server. The factory, calls and drops all
+    /// run on the calling thread, including for tools that cannot be sent between threads.
+    /// A full store refuses new sessions instead of discarding another client's work.
+    pub fn serve_http_sessions(
+        listener: TcpListener,
+        config: HttpConfig,
+        idle: Duration,
+        mut make: impl FnMut() -> io::Result<Self>,
+    ) -> io::Result<()> {
+        if idle.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "session idle timeout must be positive"));
+        }
+        let limit = config.max_sessions;
+        serve_listener(listener, config, Some(idle), |shared, jobs| {
+            let mut servers = HashMap::<String, Self>::new();
+            loop {
+                // A DELETE removes the id immediately. Reap its tools even if no more calls
+                // arrive, and before admitting another client into the vacated slot.
+                let next = jobs.recv_timeout(idle.min(Duration::from_secs(1)));
+                shared.sessions().expire(idle);
+                servers.retain(|id, _| shared.sessions().sessions.contains_key(id));
+                let job = match next {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                };
+                let reply = match job.session_id {
+                    Some(id) => match servers.get_mut(&id) {
+                        None => DispatchReply::Missing,
+                        Some(server) => {
+                            let value = server.handle_value(job.value);
+                            // Time spent on a long tool call is not idle time.
+                            shared.sessions().finish(&id);
+                            DispatchReply::Message(value, Some(id))
+                        }
+                    },
+                    None if servers.len() >= limit => DispatchReply::Unavailable("all design sessions are in use"),
+                    None => match make() {
+                        Err(_) => DispatchReply::Unavailable("could not start a design session"),
+                        Ok(mut server) => {
+                            let response = initialized(shared, server.handle_value(job.value));
+                            if let DispatchReply::Message(_, Some(id)) = &response {
+                                servers.insert(id.clone(), server);
+                            }
+                            response
+                        }
+                    },
+                };
+                let _ = job.reply_tx.send(reply);
+            }
         })
     }
 }
 
+fn serve_listener(
+    listener: TcpListener,
+    config: HttpConfig,
+    design_idle: Option<Duration>,
+    dispatch: impl FnOnce(&HttpShared, mpsc::Receiver<DispatchJob>),
+) -> io::Result<()> {
+    config.validate()?;
+    let local_addr = listener.local_addr()?;
+    if !local_addr.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to serve MCP HTTP on non-loopback address {local_addr}: only loopback addresses are permitted"),
+        ));
+    }
+    listener.set_nonblocking(true)?;
+
+    let shared = Arc::new(HttpShared {
+        token: config.token,
+        max_body: config.max_body,
+        max_connections: config.max_connections,
+        shutdown: config.shutdown,
+        sessions: Mutex::new(SessionStore::new(config.max_sessions, config.session_id_generator)),
+        design_idle,
+        open_connections: AtomicUsize::new(0),
+        active_streams: ActiveStreams::default(),
+        #[cfg(test)]
+        refuse_threads: config.refuse_threads,
+        #[cfg(test)]
+        accept_errors: config.accept_errors,
+        #[cfg(test)]
+        accept_error_delay: config.accept_error_delay,
+    });
+    let (work_tx, work_rx) = mpsc::channel::<DispatchJob>();
+
+    std::thread::scope(|scope| {
+        let accept_shared = Arc::clone(&shared);
+        let accept_tx = work_tx;
+        // With no thread to accept on there is nothing to serve: an error, not a panic (#26214).
+        let accept = start_thread(&shared, "mcp http accept", scope, move || accept_loop(listener, scope, &accept_shared, accept_tx))?;
+
+        // Admitted tool calls drain on this thread before reporting a listener error.
+        dispatch(&shared, work_rx);
+        accept.join().map_err(|_| io::Error::other("MCP HTTP accept thread ended unexpectedly"))?
+    })
+}
+
 /// Start `work` on a thread of `scope`. An error when the operating system gives no thread (its
 /// thread limit is reached), where `Scope::spawn` would panic and end the server (#26214).
-fn start_thread<'scope>(
+fn start_thread<'scope, T: Send + 'scope>(
     shared: &HttpShared,
     name: &str,
     scope: &'scope std::thread::Scope<'scope, '_>,
-    work: impl FnOnce() + Send + 'scope,
-) -> io::Result<()> {
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
     #[cfg(test)]
     if shared.refuse_threads.load(Ordering::SeqCst) {
         return Err(io::Error::new(io::ErrorKind::WouldBlock, "failed to spawn thread"));
     }
     #[cfg(not(test))]
     let _ = shared;
-    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work).map(drop)
+    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work)
+}
+
+/// A stalled stderr reader must never delay listener recovery. One bounded, best-effort
+/// process-wide diagnostic queue also avoids creating a thread for every error or listener.
+fn report_accept_retry(error: &io::Error) {
+    static DIAGNOSTICS: OnceLock<Option<mpsc::SyncSender<String>>> = OnceLock::new();
+    if let Some(sender) = DIAGNOSTICS.get_or_init(|| {
+        let (sender, messages) = mpsc::sync_channel::<String>(1);
+        std::thread::Builder::new()
+            .name("mcp http diagnostic".into())
+            .spawn(move || {
+                for message in messages {
+                    let _ = writeln!(io::stderr().lock(), "{message}");
+                }
+            })
+            .map(drop)
+            .ok()?;
+        Some(sender)
+    }) {
+        let _ = sender.try_send(format!("MCP HTTP accept failed; retrying: {error}"));
+    }
+}
+
+/// A full descriptor table can make a healthy listener temporarily refuse connections.
+/// Retry with a delay, and reset the error count when the listener becomes responsive again.
+fn accept_with_retry(
+    mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+    shutdown: &AtomicBool,
+    mut pause: impl FnMut(Duration),
+) -> io::Result<Option<TcpStream>> {
+    let mut errors = 0;
+    while !shutdown.load(Ordering::SeqCst) {
+        match accept() {
+            Ok((stream, _)) => return Ok(Some(stream)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                errors = 0;
+                pause(ACCEPT_POLL);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                if errors == 0 {
+                    report_accept_retry(&e);
+                }
+                errors += 1;
+                if errors == MAX_ACCEPT_ERRORS {
+                    return Err(io::Error::new(e.kind(), format!("MCP HTTP accept failed {errors} times in a row: {e}")));
+                }
+                pause(ACCEPT_ERROR_DELAY);
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn accept_loop<'scope>(
@@ -499,23 +721,31 @@ fn accept_loop<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     shared: &Arc<HttpShared>,
     work_tx: mpsc::Sender<DispatchJob>,
-) {
-    loop {
-        if shared.shutdown.load(Ordering::SeqCst) {
-            break;
-        }
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(ACCEPT_POLL);
-                continue;
+) -> io::Result<()> {
+    let result = loop {
+        let accept = || {
+            #[cfg(test)]
+            if shared.accept_errors.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(io::Error::other("injected accept failure"));
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            listener.accept()
+        };
+        let pause = |delay| {
+            #[cfg(test)]
+            if delay == ACCEPT_ERROR_DELAY {
+                std::thread::sleep(shared.accept_error_delay);
+                return;
+            }
+            std::thread::sleep(delay);
+        };
+        let stream = match accept_with_retry(accept, &shared.shutdown, pause) {
+            Ok(Some(stream)) => stream,
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
         };
         if shared.shutdown.load(Ordering::SeqCst) {
             drop(stream);
-            break;
+            break Ok(());
         }
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_nodelay(true);
@@ -528,12 +758,30 @@ fn accept_loop<'scope>(
             continue;
         }
 
-        let stream_id = shared.active_streams.insert(&stream);
+        let stream_id = match shared.active_streams.insert(&stream) {
+            Ok(id) => id,
+            Err(_) => {
+                // Without a file handle to track it, stopping the listener could leave this
+                // connection blocked. Refuse it and give its seat back.
+                shared.open_connections.fetch_sub(1, Ordering::Relaxed);
+                let mut stream = stream;
+                let _ = write_json_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    None,
+                    &json!({"error": "no file handle to track this connection"}),
+                    false,
+                );
+                let _ = stream.shutdown(Shutdown::Both);
+                continue;
+            }
+        };
         if shared.shutdown.load(Ordering::SeqCst) {
             shared.open_connections.fetch_sub(1, Ordering::Relaxed);
             shared.active_streams.remove(stream_id);
             let _ = stream.shutdown(Shutdown::Both);
-            break;
+            break Ok(());
         }
 
         let conn_shared = Arc::clone(shared);
@@ -561,10 +809,12 @@ fn accept_loop<'scope>(
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
-    }
+    };
+    // The shutdown flag belongs to the caller and may also serve healthy listeners.
     drop(listener);
     shared.active_streams.close_all();
     drop(work_tx);
+    result
 }
 
 struct TimedStream {
@@ -1013,7 +1263,7 @@ fn handle_connection(stream: TcpStream, shared: &HttpShared, work_tx: &mpsc::Sen
                 match head.single_header("mcp-session-id") {
                     Ok(None) => {}
                     Ok(Some(sid)) => {
-                        if !shared.sessions().touch(sid) {
+                        if !shared.accepts_session(sid) {
                             let _ = write_json_response(&mut writer, 404, "Not Found", None, &json!({"error": "session not found"}), keep_alive);
                             if !keep_alive {
                                 break;
@@ -1141,7 +1391,7 @@ fn handle_post(
     };
 
     if let Some(sid) = req_session_id.as_deref()
-        && !shared.sessions().touch(sid)
+        && !shared.accepts_session(sid)
     {
         let _ = write_json_response(writer, 404, "Not Found", None, &json!({"error": "session not found"}), false);
         return false;
@@ -1183,8 +1433,20 @@ fn handle_post(
         return write_json_response(writer, 400, "Bad Request", None, &json!({"error": "missing Mcp-Session-Id header"}), keep_alive).is_ok();
     }
 
+    // Recheck after reading the body, and keep the design alive from admission until
+    // dispatch finishes. A slow call from another client can occupy the queue for hours.
+    if let (Some(id), Some(idle)) = (req_session_id.as_deref(), shared.design_idle)
+        && !shared.sessions().reserve(id, idle)
+    {
+        return write_json_response(writer, 404, "Not Found", None, &json!({"error": "session not found"}), keep_alive).is_ok();
+    }
     let (reply_tx, reply_rx) = mpsc::channel();
-    if work_tx.send(DispatchJob { value: parsed, reply_tx }).is_err() {
+    if let Err(failed) = work_tx.send(DispatchJob { session_id: req_session_id, value: parsed, reply_tx }) {
+        if shared.design_idle.is_some()
+            && let Some(id) = failed.0.session_id
+        {
+            shared.sessions().finish(&id);
+        }
         let _ = write_json_response(writer, 503, "Service Unavailable", None, &json!({"error": "server shutting down"}), false);
         return false;
     }
@@ -1193,25 +1455,14 @@ fn handle_post(
         return false;
     };
 
-    let response_session_id = if initializing {
-        if reply.as_ref().is_some_and(|r| r.get("result").is_some()) {
-            let Some(sid) = shared.sessions().create() else {
-                return write_json_response(
-                    writer,
-                    503,
-                    "Service Unavailable",
-                    None,
-                    &json!({"error": "could not create an MCP session ID"}),
-                    keep_alive,
-                )
-                .is_ok();
-            };
-            Some(sid)
-        } else {
-            None
+    let (reply, response_session_id) = match reply {
+        DispatchReply::Message(value, id) => (value, id),
+        DispatchReply::Missing => {
+            return write_json_response(writer, 404, "Not Found", None, &json!({"error": "session not found"}), keep_alive).is_ok();
         }
-    } else {
-        req_session_id
+        DispatchReply::Unavailable(reason) => {
+            return write_json_response(writer, 503, "Service Unavailable", None, &json!({"error": reason}), keep_alive).is_ok();
+        }
     };
 
     match reply {
@@ -1325,6 +1576,7 @@ mod tests {
     struct Counter {
         count: usize,
         items: Vec<String>,
+        _lifetime: Option<mpsc::Sender<()>>,
     }
 
     impl Tools for Counter {
@@ -1635,6 +1887,155 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
+    /// Tools that clients share are told of a session when it opens, before its client has the id,
+    /// and which sessions are still there: one that has ended is dropped, one that is only quiet
+    /// is not (#31720).
+    #[test]
+    fn shared_tools_know_the_open_sessions() {
+        #[derive(Clone, Default)]
+        struct Known(Arc<Mutex<Vec<String>>>);
+        impl Tools for Known {
+            fn instructions(&self) -> String {
+                String::new()
+            }
+            fn list(&mut self) -> Vec<Value> {
+                Vec::new()
+            }
+            fn call(&mut self, _: &str, _: &Value) -> Value {
+                text_result("", false)
+            }
+            fn set_session(&mut self, session: &str) {
+                let mut known = self.0.lock().unwrap();
+                if !known.iter().any(|id| id == session) {
+                    known.push(session.into());
+                }
+            }
+            fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
+                self.0.lock().unwrap().retain(|id| open(id));
+            }
+        }
+        let token = "shared-tools-token-0123456789abcdef";
+        let config = HttpConfig::new(token);
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let known = Known::default();
+        let tools = known.clone();
+        let handle = std::thread::spawn(move || {
+            let info = Info { name: "known", title: "Known", version: "1.0.0", max_line: 1 << 16 };
+            Server::new(info, tools).serve_http_listener(listener, config)
+        });
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let open = || post_json(addr, Some(token), None, &init).header("mcp-session-id").unwrap().to_string();
+        let (quiet, ended) = (open(), open());
+        assert_eq!(*known.0.lock().unwrap(), [quiet.clone(), ended.clone()]);
+        let del =
+            format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {ended}\r\nConnection: close\r\n\r\n");
+        assert_eq!(send_raw(addr, del.as_bytes()).status, 204);
+        let new = open();
+        assert_eq!(*known.0.lock().unwrap(), [quiet, new]);
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn separate_servers_keep_their_own_tools_and_refuse_to_evict_live_clients() {
+        let token = "private-seats-token-0123456789abcdef";
+        let config = HttpConfig::new(token).with_max_sessions(2);
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let handle = std::thread::spawn(move || {
+            Server::serve_http_sessions(listener, config, Duration::from_secs(60), || {
+                let info = Info { name: "counter", title: "Counter", version: "1.0.0", max_line: 1 << 16 };
+                Ok(Server::new(info, Counter::default()))
+            })
+        });
+        let open = || post_json(addr, Some(token), None, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        let call = |id: &str, name: &str, args: Value| {
+            let rpc = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":name,"arguments":args}});
+            post_json(addr, Some(token), Some(id), &rpc)
+        };
+        let count = |id: &str| {
+            let reply = call(id, "count", json!({})).json();
+            let state: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            state["count"].as_u64().unwrap()
+        };
+        let a = open().header("mcp-session-id").unwrap().to_string();
+        let b = open().header("mcp-session-id").unwrap().to_string();
+        assert_eq!(call(&a, "add", json!({"item":"a"})).status, 200);
+        assert_eq!(open().status, 503);
+        assert_eq!((count(&a), count(&b)), (1, 0));
+        let del =
+            format!("DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nMcp-Session-Id: {a}\r\nConnection: close\r\n\r\n");
+        assert_eq!(send_raw(addr, del.as_bytes()).status, 204);
+        assert_eq!(call(&a, "count", json!({})).status, 404);
+        let c = open().header("mcp-session-id").unwrap().to_string();
+        assert_eq!((count(&b), count(&c)), (0, 0));
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn idle_design_is_dropped_without_further_traffic() {
+        let token = "idle-session-token-0123456789abcdef";
+        let config = HttpConfig::new(token).with_max_sessions(1);
+        let listener = bind_loopback(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+        let (tx, rx) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let mut lifetime = Some(tx);
+            Server::serve_http_sessions(listener, config, Duration::from_millis(50), || {
+                let info = Info { name: "counter", title: "Counter", version: "1.0.0", max_line: 1 << 16 };
+                Ok(Server::new(info, Counter { _lifetime: lifetime.take(), ..Counter::default() }))
+            })
+        });
+        let response = post_json(addr, Some(token), None, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+        let id = response.header("mcp-session-id").unwrap();
+        // Dropping the tools disconnects the channel. No second client needs to connect.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(post_json(addr, Some(token), Some(id), &json!({"jsonrpc":"2.0","id":2,"method":"ping"})).status, 404);
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn queued_and_running_calls_keep_a_design_alive_until_the_last_call_finishes() {
+        let mut store = SessionStore::new(1, None);
+        let id = store.create().unwrap();
+        let ttl = Duration::from_secs(60);
+        assert!(store.reserve(&id, ttl));
+        // A different client occupies the dispatch thread past the idle deadline.
+        store.sessions.get_mut(&id).unwrap().last_used = Instant::now() - ttl;
+        store.expire(ttl);
+        // This design is still active, so a second call can arrive while the first runs.
+        assert!(store.accepts(&id, ttl));
+        assert!(store.reserve(&id, ttl));
+        store.finish(&id);
+        store.sessions.get_mut(&id).unwrap().last_used = Instant::now() - ttl;
+        store.expire(ttl);
+        assert!(store.accepts(&id, ttl));
+        store.finish(&id);
+        assert!(store.accepts(&id, ttl));
+        store.sessions.get_mut(&id).unwrap().last_used = Instant::now() - ttl;
+        assert!(!store.reserve(&id, ttl));
+        store.expire(ttl);
+        assert!(!store.sessions.contains_key(&id));
+    }
+
+    #[test]
+    fn only_idle_sessions_are_retired() {
+        let mut store = SessionStore::new(2, None);
+        let idle = store.create().unwrap();
+        let live = store.create().unwrap();
+        let ttl = Duration::from_secs(60);
+        store.sessions.get_mut(&idle).unwrap().last_used = Instant::now() - ttl;
+        store.expire(ttl);
+        assert!(!store.touch(&idle));
+        assert!(store.touch(&live));
+    }
+
     #[test]
     fn get_and_delete_consume_framed_bodies_before_reusing_connection() {
         let token = "keep-alive-token-0123456789abcdef";
@@ -1790,5 +2191,117 @@ mod tests {
         let (_, _, handle) = start_test_server_with_config(config);
         let served = handle.join().unwrap();
         assert_eq!(served.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn a_failed_accept_keeps_the_existing_session_alive() {
+        let token = "accept-error-test-token";
+        let config = HttpConfig::new(token);
+        let errors = Arc::clone(&config.accept_errors);
+        let (addr, stop, handle) = start_test_server_with_config(config);
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let response = post_json(addr, Some(token), None, &init);
+        let sid = response.header("mcp-session-id").unwrap().to_string();
+        let add = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add", "arguments": {"item": "unsaved"}}});
+        assert_eq!(post_json(addr, Some(token), Some(&sid), &add).status, 200);
+
+        errors.store(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while errors.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(errors.load(Ordering::SeqCst), 0);
+        let count = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "count", "arguments": {}}});
+        let response = post_json(addr, Some(token), Some(&sid), &count);
+        assert_eq!(response.status, 200);
+        let state: Value = serde_json::from_str(response.json()["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["items"], json!(["unsaved"]));
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn repeated_accept_failures_are_delayed_and_eventually_return_an_error() {
+        let shutdown = AtomicBool::new(false);
+        let mut attempts = 0;
+        let mut pauses = Vec::new();
+        let result = accept_with_retry(
+            || {
+                attempts += 1;
+                Err(io::Error::other("listener broken"))
+            },
+            &shutdown,
+            |delay| pauses.push(delay),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(attempts, MAX_ACCEPT_ERRORS);
+        assert_eq!(pauses, vec![ACCEPT_ERROR_DELAY; MAX_ACCEPT_ERRORS - 1]);
+        assert!(error.to_string().contains("listener broken"));
+    }
+
+    #[test]
+    fn a_permanent_accept_failure_closes_active_connections_and_returns_an_error() {
+        let token = "permanent-accept-error";
+        let mut config = HttpConfig::new(token);
+        config.accept_error_delay = Duration::ZERO;
+        let errors = Arc::clone(&config.accept_errors);
+        let shutdown = Arc::clone(&config.shutdown);
+        let peer_config = HttpConfig::new(token).with_shutdown(Arc::clone(&shutdown));
+        let (peer_addr, peer_stop, peer_handle) = start_test_server_with_config(peer_config);
+        let peer_init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let peer_response = post_json(peer_addr, Some(token), None, &peer_init);
+        let peer_sid = peer_response.header("mcp-session-id").unwrap().to_string();
+        let add = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "add", "arguments": {"item": "unsaved"}}});
+        assert_eq!(post_json(peer_addr, Some(token), Some(&peer_sid), &add).status, 200);
+        let (addr, _, handle) = start_test_server_with_config(config);
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}).to_string();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{init}",
+            init.len(),
+        )
+        .unwrap();
+        let mut reader = BufReader::new(stream);
+        let response = read_raw_response(&mut reader);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("connection"), Some("keep-alive"));
+
+        errors.store(MAX_ACCEPT_ERRORS, Ordering::SeqCst);
+        assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+        let error = handle.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("injected accept failure"));
+        // A fault on this listener is not a caller request to stop its healthy peer.
+        assert!(!shutdown.load(Ordering::SeqCst));
+        let count = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "count", "arguments": {}}});
+        let peer_response = post_json(peer_addr, Some(token), Some(&peer_sid), &count);
+        assert_eq!(peer_response.status, 200);
+        let state: Value = serde_json::from_str(peer_response.json()["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["items"], json!(["unsaved"]));
+        peer_stop.stop();
+        peer_handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_responsive_listener_resets_the_error_count_and_stop_ends_retries() {
+        let shutdown = AtomicBool::new(false);
+        let mut attempts = 0;
+        let result = accept_with_retry(
+            || {
+                attempts += 1;
+                if attempts == MAX_ACCEPT_ERRORS {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                if attempts == 2 * MAX_ACCEPT_ERRORS - 1 {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                Err(io::Error::other("temporary listener fault"))
+            },
+            &shutdown,
+            |_| {},
+        );
+        assert!(result.unwrap().is_none());
+        assert_eq!(attempts, 2 * MAX_ACCEPT_ERRORS - 1);
     }
 }

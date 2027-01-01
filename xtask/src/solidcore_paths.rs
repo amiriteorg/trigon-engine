@@ -199,7 +199,7 @@ pub fn is_scanned(rel: &str) -> bool {
         && !dirs.iter().any(|d| d.starts_with('.') || *d == "target" || *d == "node_modules")
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
+pub fn walk(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in entries {
         let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -373,7 +373,13 @@ mod tests {
     #[test]
     fn idents_come_from_solidcore_packages() {
         let m = |n: &str| (String::new(), format!("[package]\nname = \"{n}\"\n"));
-        let got = solidcore_idents(&[m("solidcore"), m("solidcore-ops"), m("goldens"), (String::new(), "[workspace]\n".into())]);
+        let got = solidcore_idents(&[
+            m("solidcore"),
+            m("solidcore-ops"),
+            m("solidcore-weld-values"),
+            m("goldens"),
+            (String::new(), "[workspace]\n".into()),
+        ]);
         assert_eq!(got, ["solidcore", "solidcore_ops"]);
     }
 

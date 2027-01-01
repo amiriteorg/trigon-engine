@@ -14,14 +14,15 @@ use serde_json::{Value, json};
 
 use super::check::whole;
 use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySchema, mirror_as, mirror_symmetry};
-use super::config::NameList;
+use super::config::{NameList, NameOrIdList};
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
-    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
-    FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
-    PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
-    ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, ChamferCornerParam, ChamferOverflowParam, CombineOperation, ConventionParam, Direction3, DirectionParam,
+    DraftCornerParam, EdgeRefs, ExtentKeyword, ExtrudeOperation, FaceRef, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam,
+    FilletOverflowParam, FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam,
+    OperationParam, PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors,
+    ScaleSize, SketchRef, StringList, ThinEndsParam, ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam,
+    feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -68,6 +69,10 @@ pub struct BoxParams {
     /// `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -129,7 +134,8 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Which of the sketch's profiles to extrude. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild.
     /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
     /// with `curves`).
     #[serde(default, deserialize_with = "present")]
@@ -173,6 +179,12 @@ pub struct ExtrudeParams {
     /// meets a solid body's material, or, where it starts inside it, until it leaves it.
     #[serde(default)]
     pub to_next: Option<bool>,
+    /// Profile offset: every side of the profile moved by this in the sketch plane before it is
+    /// extruded, per side (positive: outward, so a cut of a 10 mm circle with 0.2 mm makes a
+    /// 10.4 mm hole; negative: into the material). The sketch stays as drawn. Default: 0. Not for
+    /// a thin wall.
+    #[serde(default)]
+    pub profile_offset: Option<LengthExpr>,
     /// Draft angle of the side walls (positive: outward, so the far end is larger along the
     /// extrusion direction; negative: inward, so the far end is smaller). With `direction:
     /// symmetric` it drafts both halves from the start plane; with `distance2`, the first side.
@@ -237,7 +249,8 @@ pub struct ExtrudeParams {
     pub to_body_apart: Option<bool>,
     /// True with no `targets`: a Join or Cut takes every body it touches each time the model
     /// rebuilds, hidden or not, without the default a Join from a body's face stores or the
-    /// shown bodies kept as its participants.
+    /// shown bodies kept as its participants. A Cut or Intersect from a profile on the face of a
+    /// body in a component inside the active one still changes only the bodies of that component.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -266,7 +279,11 @@ pub struct ExtrudeParams {
     /// that body, and the body a Join To Object runs to.
     #[serde(default)]
     pub targets: Option<StringList>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -308,6 +325,10 @@ pub struct ExtrudeParams {
     /// face. False: a face per fitted piece, as thin extrudes saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// With `thin`: the ends at which the space inside a closed wall is closed by a plate as
+    /// thick as the wall. Default: none.
+    #[serde(default)]
+    pub close_ends: Option<ThinEndsParam>,
 }
 
 /// Revolve sketch profiles (or a planar body face) about an axis into a solid.
@@ -316,10 +337,13 @@ pub struct ExtrudeParams {
 pub struct RevolveParams {
     /// The axis to turn about.
     pub axis: RevolveAxis,
-    /// How far to turn: its size is more than 0 and at most 360 degrees, and a negative angle
-    /// turns the other way. With `angle2`, the angle on the first side, the two adding up to the
-    /// turn; with `direction: symmetric`, the whole turn, split either side. Default: 360 deg.
-    /// Not used when `to` is given, though it must still evaluate.
+    /// How far to turn: its size is more than 0 and at most 360 degrees. A positive angle turns
+    /// the profile out of the sketch plane towards the side the sketch's normal points (with
+    /// `face`, the face's outward normal), whichever way the axis points and whichever side of
+    /// the axis the profile lies on; a negative angle turns it the other way. This is not the
+    /// right-hand rule about the axis. With `angle2`, the angle on the first side, the two adding
+    /// up to the turn; with `direction: symmetric`, the whole turn, split either side. Default:
+    /// 360 deg. Not used when `to` is given, though it must still evaluate.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// Two Sides: the angle on the other side, turned back from the profile. With `angle`, it
@@ -329,7 +353,8 @@ pub struct RevolveParams {
     #[serde(default)]
     pub angle2: Option<AngleExpr>,
     /// `symmetric` splits the angle evenly either side of the profile, whichever way the axis
-    /// points. The handler ignores every other value.
+    /// points. `positive` turns one way, the same as leaving it out. The command refuses every
+    /// other value, `null` aside, whatever the parameter check.
     #[serde(default)]
     pub direction: Option<RevolveDirection>,
     /// When true, the same as `direction: symmetric`.
@@ -349,9 +374,10 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub join_profile_curves: Option<bool>,
-    /// Turn until this face, vertex or point (To Object), or a plane through the axis or a
-    /// construction point, followed when it moves. Takes the place of `angle`, `angle2` and
-    /// `direction`.
+    /// Turn until this face, vertex or point (To Object), or a plane or a construction point,
+    /// followed when it moves. A plane that does not hold the axis, or a planar face
+    /// (`{face: [x, y, z]}`), ends the solid in its plane. Takes the place of `angle`, `angle2`
+    /// and `direction`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "RevolveToPoint")]
     pub to: Option<RevolveToPoint>,
@@ -360,8 +386,9 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to revolve. Default: all of them. Ignored when `face` is
-    /// given.
+    /// Which of the sketch's profiles to revolve. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild. Ignored when `face`
+    /// is given.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -398,12 +425,18 @@ pub struct RevolveParams {
     /// from a sketch on one: that body. Explicit `targets` or `participants` replace it.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All. A Cut
+    /// or Intersect from a profile on the face of a body in a component inside the active one
+    /// still changes only the bodies of that component.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -419,8 +452,8 @@ pub struct RevolveParams {
 pub struct FeatureNotice {
     /// The text to show.
     pub message: String,
-    /// How the bodies split off touched the others: `along_edge`, `at_point` or `touching` (along
-    /// a line or at a point their boundaries don't hold).
+    /// How the bodies split off touched the others: `along_edge`, `along_line`, `at_point` or
+    /// `touching` (along a line or at a point their boundaries don't hold).
     pub contact: String,
     /// The command that changes the feature as the notice offers.
     pub action: NoticeAction,
@@ -488,6 +521,10 @@ pub struct CylinderParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -530,6 +567,10 @@ pub struct SphereParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -588,6 +629,10 @@ pub struct WedgeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -628,6 +673,10 @@ pub struct TorusParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -637,13 +686,15 @@ pub struct TorusParams {
     pub common: FeatureCommon,
 }
 
-/// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle (a
-/// point when its radius is 1e-6 mm or less). Its radii, height and base are within 1e7 mm.
+/// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle
+/// (either is a point when its radius is 1e-6 mm or less, not both). Its radii, height and base
+/// are within 1e7 mm.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConeParams {
-    /// The base circle's radius, above 1e-6 mm. Give it or `diameter`; when both are given,
-    /// `radius` is used.
+    /// The base circle's radius, 0 or more; up to 1e-6 mm makes a cone pointed at its base (the
+    /// top radius is then above 1e-6 mm). Give it or `diameter`; when both are given, `radius`
+    /// is used.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// The base circle's diameter, instead of `radius`.
@@ -696,6 +747,10 @@ pub struct ConeParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created or modified bodies are dynamically targeted by this
+    /// join, cut, or intersect alongside `targets`.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -749,6 +804,9 @@ pub struct PipeParams {
     /// those the pipe doesn't meet), or for a cut or intersect where it has none, every body.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -767,7 +825,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to sweep. Default: all of them.
+    /// Which of the sketch's profiles to sweep. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -825,12 +884,16 @@ pub struct SweepParams {
     /// or for a cut or intersect where it has none, every body.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -865,6 +928,16 @@ pub struct SurfaceSweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
+    /// Points on a body's edges to sweep instead of a sketch's curves, 1 to 1000: edges that all lie
+    /// round one flat face. They come into a sketch on that face as linked curves, so the sweep
+    /// follows them when the body changes.
+    #[serde(default, deserialize_with = "profile_edges_opt", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PathEdgePoints")]
+    pub profile_edges: Option<PathEdgePoints>,
+    /// The name of the body `profile_edges` are on. Needed only where edges of several bodies meet
+    /// at the first point.
+    #[serde(default, deserialize_with = "profile_body_opt", skip_serializing_if = "Option::is_none")]
+    pub profile_body: Option<String>,
     /// Each index or point pick is exactly the region it names. Without it, a pick on a drawn
     /// profile that reference geometry (a face's projected outline) cuts into regions takes the
     /// whole drawn profile. The dialogs send `true`: they highlight the regions they pick.
@@ -893,10 +966,15 @@ pub struct SurfaceSweepParams {
     #[serde(default)]
     pub stays_surface: Option<bool>,
     /// Default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's
-    /// are (not with a twist, an end scale, rails or an orientation direction). False: a wall per
+    /// are (not with a twist, an end scale, rails or an orientation by a direction or faces). False: a wall per
     /// span, as surface sweeps saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// Default true: a construction curve is not swept as a profile. The path and the rails are
+    /// followed either way. False sweeps a construction profile curve, as surface sweeps saved
+    /// before it keep.
+    #[serde(default)]
+    pub omit_construction: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -938,6 +1016,9 @@ pub struct BoundingSolidParams {
     /// The bodies to enclose (`participants` doesn't change which). Default: all of them.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are enclosed.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList>,
     /// How much larger than the bodies on every side. Default: 0.
     #[serde(default)]
     pub margin: Option<LengthExpr>,
@@ -951,6 +1032,14 @@ pub struct BoundingSolidParams {
     pub component: Option<super::component_link::ComponentRef>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+fn bodies_or_features_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
+}
+
+fn tools_or_features_required(schema: &mut Schema) {
+    schema.insert("anyOf".into(), json!([{"required": ["tools"]}, {"required": ["tool_features"]}]));
 }
 
 /// What a Scale grows its bodies about: the bodies' centre, or a reference.
@@ -971,19 +1060,51 @@ pub enum ScaleCentre {
     Center,
 }
 
+#[derive(Debug, Deserialize)]
+struct ScaleParamsRaw {
+    #[serde(default, deserialize_with = "scale_bodies_opt")]
+    bodies: Option<StringList>,
+    #[serde(default, deserialize_with = "feature_refs_non_empty")]
+    body_features: Option<super::types::FeatureRefList<true>>,
+    #[serde(default)]
+    factor: Option<NumberExpr>,
+    #[serde(default)]
+    factors: Option<ScaleFactors>,
+    #[serde(default)]
+    size: Option<ScaleSize>,
+    #[serde(default)]
+    origin: Option<Point3>,
+    #[serde(default)]
+    about: Option<ScaleAboutParam>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    participants: Option<StringList>,
+}
+
 /// Scale bodies about a point.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = bodies_or_features_required)]
 pub struct ScaleParams {
     /// The bodies to scale.
-    pub bodies: StringList,
-    /// The same factor in every direction, above 1e-9 and below 1e6. Give it or `factors`.
+    #[serde(default)]
+    pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are scaled.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
+    /// The same factor in every direction, above 1e-9 and below 1e6. Give it, `factors` or `size`.
     #[serde(default)]
     pub factor: Option<NumberExpr>,
     /// Different factors along X, Y and Z, each above 1e-9 and below 1e6. When given, these set
     /// the scale; a `factor` given too has no effect but must still evaluate.
     #[serde(default)]
     pub factors: Option<ScaleFactors>,
+    /// The size the bodies get along X, Y and Z of their part, instead of factors: three lengths,
+    /// null for an axis that keeps its size, `[100, null, "w / 2"]`. It is the size of the box
+    /// round all of them. The feature keeps each length over the size the bodies have now: a
+    /// parameter in the length still drives it, and a later change of the bodies scales with it.
+    #[serde(default)]
+    pub size: Option<ScaleSize>,
     /// A fixed point that stays where it is, in mm. Default: the origin. Not with `about`.
     #[serde(default)]
     pub origin: Option<Point3>,
@@ -1004,18 +1125,83 @@ pub struct ScaleParams {
     pub participants: Option<StringList>,
 }
 
+impl<'de> Deserialize<'de> for ScaleParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let r = ScaleParamsRaw::deserialize(d)?;
+        if r.bodies.is_none() && r.body_features.is_none() {
+            return Err(D::Error::custom(whole("`bodies` must list bodies")));
+        }
+        Ok(ScaleParams {
+            bodies: r.bodies,
+            body_features: r.body_features,
+            factor: r.factor,
+            factors: r.factors,
+            size: r.size,
+            origin: r.origin,
+            about: r.about,
+            name: r.name,
+            participants: r.participants,
+        })
+    }
+}
+
+fn scale_bodies_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<StringList>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Err(D::Error::custom(whole("`bodies` must list bodies"))),
+        v => StringList::deserialize(v).map(Some).map_err(D::Error::custom),
+    }
+}
+
+fn feature_refs_non_empty<'de, D: Deserializer<'de>>(d: D) -> Result<Option<super::types::FeatureRefList<true>>, D::Error> {
+    super::types::FeatureRefList::<true>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct CombineParamsRaw {
+    #[serde(deserialize_with = "target_body")]
+    target: String,
+    #[serde(default, deserialize_with = "tool_bodies_opt")]
+    tools: Option<NameList>,
+    #[serde(default, deserialize_with = "feature_refs_non_empty")]
+    tool_features: Option<super::types::FeatureRefList<true>>,
+    #[serde(default)]
+    operation: Option<CombineOperation>,
+    #[serde(default)]
+    touching: Option<TouchingParam>,
+    #[serde(default)]
+    keep_tools: Option<bool>,
+    #[serde(default)]
+    offset: Option<LengthExpr>,
+    #[serde(default)]
+    offset_edges: Option<OffsetEdgesParam>,
+    #[serde(default)]
+    offset_faces: Option<ToolFacesParam>,
+    #[serde(default)]
+    offset_radius: Option<LengthExpr>,
+    #[serde(default)]
+    placement: Option<Vec<super::joints::CombineConstraintParam>>,
+    #[serde(default)]
+    new_component: Option<bool>,
+    #[serde(default)]
+    component_name: Option<String>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    common: FeatureCommon,
+}
+
 /// Combine bodies: join the tool bodies to the target, cut them from it, or keep only the space
 /// the target shares with them. Whether each body exists stays the handler's to check.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = tools_or_features_required)]
 pub struct CombineParams {
     /// The body the tools combine with, by name.
-    #[serde(deserialize_with = "target_body")]
     #[schemars(with = "String")]
     pub target: String,
-    #[serde(deserialize_with = "tool_bodies")]
+    #[serde(default)]
     #[schemars(schema_with = "tool_bodies_schema")]
-    pub tools: NameList,
+    pub tools: Option<NameList>,
+    /// Upstream features whose live created bodies are dynamically combined as tools.
+    #[serde(default)]
+    pub tool_features: Option<super::types::FeatureRefList<true>>,
     /// What the tools do to the target. Default: join.
     #[serde(default)]
     pub operation: Option<CombineOperation>,
@@ -1054,8 +1240,33 @@ pub struct CombineParams {
     /// " Combined".
     #[serde(default)]
     pub component_name: Option<String>,
-    #[serde(flatten, deserialize_with = "feature_common")]
+    #[serde(flatten)]
     pub common: FeatureCommon,
+}
+
+impl<'de> Deserialize<'de> for CombineParams {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let r = CombineParamsRaw::deserialize(d)?;
+        if r.tools.is_none() && r.tool_features.is_none() {
+            return Err(D::Error::custom(whole(NO_TOOLS)));
+        }
+        Ok(CombineParams {
+            target: r.target,
+            tools: r.tools,
+            tool_features: r.tool_features,
+            operation: r.operation,
+            touching: r.touching,
+            keep_tools: r.keep_tools,
+            offset: r.offset,
+            offset_edges: r.offset_edges,
+            offset_faces: r.offset_faces,
+            offset_radius: r.offset_radius,
+            placement: r.placement,
+            new_component: r.new_component,
+            component_name: r.component_name,
+            common: r.common,
+        })
+    }
 }
 
 /// `target`: a body name, with the handler's message for anything else, `null` included.
@@ -1074,6 +1285,26 @@ fn path_body_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::E
         Value::Null => Ok(None),
         Value::String(name) => Ok(Some(name)),
         _ => Err(D::Error::custom(whole("`path_body` must be a body name"))),
+    }
+}
+
+/// `profile_edges`: the points of [`PathEdgePoints`], refused in the handler's words.
+fn profile_edges_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PathEdgePoints>, D::Error> {
+    let v = Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(None);
+    }
+    PathEdgePoints::deserialize(v)
+        .map(Some)
+        .map_err(|_| D::Error::custom(whole("`profile_edges` must list 1 to 1000 points [x, y, z] on a body's edges")))
+}
+
+/// `profile_body`: a name; `null` is none.
+fn profile_body_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(name) => Ok(Some(name)),
+        _ => Err(D::Error::custom(whole("`profile_body` must be a body name"))),
     }
 }
 
@@ -1119,12 +1350,12 @@ const NO_TOOLS: &str = "`tools` must list bodies";
 /// `tools`: a name or a list of names, as `params::string_list` reads it and with its messages,
 /// and at least one. An empty list, and `null` (which the reader reads as none), get the
 /// handler's message for no tools.
-fn tool_bodies<'de, D: Deserializer<'de>>(d: D) -> Result<NameList, D::Error> {
+fn tool_bodies_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NameList>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Err(D::Error::custom(whole(NO_TOOLS))),
         v => match NameList::deserialize(v).map_err(D::Error::custom)? {
             NameList(names) if names.is_empty() => Err(D::Error::custom(whole(NO_TOOLS))),
-            names => Ok(names),
+            names => Ok(Some(names)),
         },
     }
 }
@@ -1182,13 +1413,15 @@ pub struct OffsetPlaneParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PlaneAtAngleParams {
-    /// The plane to turn. Omitted with a body edge as `axis`: a flat face that meets the edge, so
-    /// the plane goes through the edge and `angle` is measured from that face (#20233). Omitted with
-    /// a sketch line as `axis`: the plane goes through the line, square to its sketch at 0 (#17274).
+    /// The plane to turn. Omit for an origin, construction or `{origin, dir}` axis to turn XY
+    /// brought onto the current axis (XZ when the sine of the angle to vertical is at most 1e-6).
+    /// This always goes through the axis and excludes `direction_only`. A straight edge needs an
+    /// adjacent flat face along it to measure `angle` from (#20233). A 2D sketch line alone gives
+    /// a plane through the line, square to its sketch at 0° (#17274).
     #[serde(default)]
     pub base: Option<PlaneOrFace>,
     /// The axis it turns about. A picked edge's or face's axis points the way its largest
-    /// component is positive. A sketch line `{sketch, curve}` only with no `base`.
+    /// component is positive. A sketch line `{sketch, curve}` needs `base` if the sketch is 3D.
     pub axis: PlaneAxis,
     /// How far to turn, counterclockwise looking back along `axis`'s direction.
     pub angle: AngleExpr,
@@ -1202,7 +1435,7 @@ pub struct PlaneAtAngleParams {
     pub pivot: Option<GeoRefParam>,
     /// Bring `base` onto the axis first (moved along its normal, tilted when the axis is not
     /// parallel to it), so the plane goes through the whole axis even when it is off the base.
-    /// Not with `direction_only`. Default false: `base` turns about the axis where it is.
+    /// Not with `direction_only`. With an explicit `base`, default false: turn it where it is.
     #[serde(default)]
     pub through_axis: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
@@ -1218,9 +1451,9 @@ pub struct PlaneAtAngleParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MirrorParams {
-    /// The features to mirror, by name. Read when `bodies` lists none.
+    /// The features to mirror, by name or id. Read when `bodies` lists none.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to mirror, by name as the viewport shows them (or explicitly qualified as
     /// `NAME (Occ:1)`): a further instance's copy goes where that instance is.
     #[serde(default)]
@@ -1266,7 +1499,15 @@ pub struct MirrorParams {
 /// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
 fn fillet_selection(schema: &mut Schema) {
     fillet_size(schema);
-    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
+    // Keep the alternatives as required keys so find_commands can list them.
+    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["between_faces"]}]));
+    schema.insert(
+        "not".into(),
+        json!({
+            "required": ["between_faces"],
+            "anyOf": [{"required": ["faces"]}, {"required": ["edges"]}, {"required": ["edge_radii"]}]
+        }),
+    );
 }
 
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
@@ -1274,14 +1515,22 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
-    /// Faces whose boundary edges are found again on replay.
+    /// With `type: full_round`, pick three flat faces of one prism in order. Pick a side,
+    /// the end to round and the parallel side. Other types round each face's eligible boundary
+    /// edges, found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,
+    /// Round only the edges shared by two faces on one solid, saving those edges. If a
+    /// single straight Chamfer separates two planar faces, replace its bevel with a
+    /// constant, exact round instead. This saves both faces and the bevel.
+    /// Omit `faces`, `edges` and `edge_radii`. Tangent propagation must be off.
+    #[serde(default)]
+    pub between_faces: Option<[FaceRef; 2]>,
     /// The edges to round: a point on each, or `{body, index}`.
     #[serde(default)]
     pub edges: Option<EdgeRefs>,
     /// The radius; the chord's width with `type: chord`, the equivalent circular setback with
-    /// `type: curvature`, the start radius with `type: variable` or `spline`.
+    /// `type: curvature`, the start radius with `type: variable` or `spline`. Omit for a full round.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// `type: two_distance`: the setback on the more upward-facing face.
@@ -1297,8 +1546,8 @@ pub struct FilletParams {
     /// body, shown or hidden, and a point on edges of 2 bodies is refused, naming them.
     #[serde(default)]
     pub body: Option<String>,
-    /// Round each picked edge's tangent chain with it. Default: true; false rounds exactly the
-    /// picked edges.
+    /// Round each picked edge's tangent chain with it. Defaults to true except with `between_faces`,
+    /// which requires tangent propagation off.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
     /// Each picked edge's own radius, one per edge in the order of `edges`, all rounded in one
@@ -1342,14 +1591,54 @@ pub struct FilletParams {
     pub turn: Option<FilletTurnParam>,
     #[serde(default)]
     pub overflow: Option<FilletOverflowParam>,
+    /// The feature, by id or name, that the fillet goes right after in the timeline. The edges
+    /// are picked on the bodies as they were right after it, and the history marker stays after
+    /// the same features. Not past the history marker. Default: at the history marker.
+    #[serde(default)]
+    pub after: Option<IdOrName>,
+    /// With `after`: make the fillet even when a later feature that worked fails; the reply's
+    /// `broken` lists them. Default: false, the fillet is refused.
+    #[serde(default)]
+    pub allow_errors: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
 
+/// A full round takes only its three faces and the usual body and feature settings.
+pub(crate) const FULL_ROUND_FORBIDDEN: &[&str] = &[
+    "edges",
+    "between_faces",
+    "radius",
+    "distance",
+    "distance2",
+    "flip",
+    "tangent_chain",
+    "edge_radii",
+    "radius2",
+    "start",
+    "mid",
+    "smooth",
+    "radii",
+    "knots",
+    "fit",
+    "corner",
+    "setbacks",
+    "turn",
+    "overflow",
+];
+
 fn fillet_size(schema: &mut Schema) {
     schema.insert("if".into(), json!({"required": ["type"], "properties": {"type": {"pattern": "^[tT][wW][oO]_[dD][iI][sS][tT][aA][nN][cC][eE]$"}}}));
     schema.insert("then".into(), json!({"required": ["distance", "distance2"]}));
-    schema.insert("else".into(), json!({"required": ["radius"]}));
+    let excluded: Vec<_> = FULL_ROUND_FORBIDDEN.iter().map(|key| json!({"required": [key]})).collect();
+    schema.insert(
+        "else".into(),
+        json!({
+            "if": {"required": ["type"], "properties": {"type": {"pattern": "^[fF][uU][lL][lL]_[rR][oO][uU][nN][dD]$"}}},
+            "then": {"required": ["faces"], "properties": {"faces": {"type": "array", "minItems": 3, "maxItems": 3}}, "not": {"anyOf": excluded}},
+            "else": {"required": ["radius"]}
+        }),
+    );
 }
 
 fn face_or_edges(schema: &mut Schema) {
@@ -1451,11 +1740,23 @@ pub struct ChamferParams {
     /// edges.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
+    #[serde(default)]
+    pub corner: Option<ChamferCornerParam>,
+    #[serde(default)]
+    pub overflow: Option<ChamferOverflowParam>,
+    /// The feature, by id or name, that the chamfer goes right after in the timeline, as
+    /// `solid.fillet`'s `after`.
+    #[serde(default)]
+    pub after: Option<IdOrName>,
+    /// With `after`: make the chamfer even when a later feature that worked fails, as
+    /// `solid.fillet`'s `allow_errors`.
+    #[serde(default)]
+    pub allow_errors: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
 
-/// The radius `fit: reduce` gave one edge.
+/// The radius applied to one edge.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AppliedRadius {
     /// A point on the edge.
@@ -1464,15 +1765,15 @@ pub struct AppliedRadius {
     pub radius: f64,
 }
 
-/// What `solid.fillet` returns: a feature command's reply, with the radii `fit: reduce` used.
+/// What `solid.fillet` returns: a feature command's reply, with any automatically chosen radii.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FilletResult {
     #[serde(flatten)]
     pub feature: FeatureResult,
-    /// With `fit: reduce` where it reduced the radius: the smallest radius used.
+    /// The automatic full round radius, or the smallest radius used by `fit: reduce` if reduced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_applied: Option<f64>,
-    /// With `fit: reduce` where it reduced the radius: each edge's radius.
+    /// The radius of each edge in a full round or a reduced fillet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radii_applied: Option<Vec<AppliedRadius>>,
 }
@@ -1506,8 +1807,8 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
     reversed_at(d, "reversed2")
 }
 
-/// Copy features, bodies or components evenly round an axis. Give one of `features`, `bodies` or
-/// `components`. One undo step.
+/// Copy features, bodies, components or picked faces evenly round an axis. Give one of
+/// `features`, `bodies`, `components` or `faces`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
@@ -1518,21 +1819,30 @@ pub struct PatternCircularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is copied, and each copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components`, `occurrences` or `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The components to place more of, by id or name, each from its first placement. The reply
     /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
-    /// `components`.
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The axis to turn about. The coordinates of `{origin, dir}`'s origin may also be length
@@ -1591,6 +1901,10 @@ pub enum PatternResult {
         /// Why the copies were placed once, as free placements, with no pattern feature.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         warning: Option<String>,
+        /// Each part a Combine had used up a body of, tools not kept: its free copies place a copy
+        /// of it of its own instead, as `occurrence.copy` does. Left out when there is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        independent: Vec<super::component::IndependentPlacement>,
         /// In the warn parameter-check mode: what the call's parameters got wrong.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         param_warnings: Vec<String>,
@@ -1615,6 +1929,9 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "StringList")]
     pub bodies: Option<StringList>,
+    /// Upstream features whose live created bodies are moved or copied.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList>,
     /// Component occurrence paths, root first, to copy independently. Requires `copy: true`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Vec<u64>>")]
@@ -1640,6 +1957,12 @@ pub struct MoveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "GeoRefParam")]
     pub about: Option<GeoRefParam>,
+    /// With `origin` and `angle`: `origin` belongs to the bodies, so the turn keeps its place
+    /// relative to the centre of their bounding box when an earlier step moves them. Default
+    /// false: `origin` stays where it is.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub follow_bodies: Option<bool>,
     /// Angle expression; default zero.
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "AngleExpr")]
@@ -1780,8 +2103,8 @@ fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
             {"anyOf":[{"type":"integer","minimum":0}, name]}, member]}})
 }
 
-/// Copy features, bodies or components in a row, or a grid with a second direction. Give one of
-/// `features`, `bodies` or `components`. One undo step.
+/// Copy features, bodies, components or picked faces in a row, or a grid with a second direction.
+/// Give one of `features`, `bodies`, `components` or `faces`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
@@ -1792,21 +2115,30 @@ pub struct PatternRectangularParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is copied, and each copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components`, `occurrences` or `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The components to place more of, by id or name, each from its first placement. The reply
     /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
-    /// `components`.
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     // `dir1` is optional in the type and required in the schema: left out, the handler refuses
@@ -1873,14 +2205,15 @@ pub struct PatternRectangularParams {
     /// What sets the first direction's copies: `count_spacing` (the default: `count1` and
     /// `spacing1`), `count_extent` (`count1` and `extent1`; the spacing is the extent divided by
     /// one less than the count) or `spacing_extent` (`spacing1` and `extent1`; as many copies as
-    /// fit, none past the extent's end) or `count_list` (`count1` and `spacing_list1`).
+    /// fit, none past the extent's end), `count_list` (`count1` and `spacing_list1`), or
+    /// `count_total` (`count1` and `extent1`, including seed width; body or feature seeds).
     #[serde(default, deserialize_with = "pattern_distance1")]
     pub distance1: Option<PatternDistanceParam>,
     /// What sets the second direction's copies, as `distance1`.
     #[serde(default, deserialize_with = "pattern_distance2")]
     pub distance2: Option<PatternDistanceParam>,
     /// The distance from the first copy to the last along the first direction, greater than
-    /// zero, for `count_extent` and `spacing_extent`.
+    /// zero, for `count_extent` and `spacing_extent`; occupied length for `count_total`.
     #[serde(default)]
     pub extent1: Option<LengthExpr>,
     /// The extent along the second direction.
@@ -1927,6 +2260,7 @@ pub struct PatternRectangularParams {
 pub enum PatternDistanceParam {
     CountSpacing,
     CountExtent,
+    CountTotal,
     SpacingExtent,
     CountList,
 }
@@ -1937,7 +2271,7 @@ fn distance_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<Patt
         Value::Null => Ok(None),
         v => serde_json::from_value(v)
             .map(Some)
-            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list")))),
+            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent, count_list or count_total")))),
     }
 }
 
@@ -2040,6 +2374,17 @@ impl JsonSchema for PathOrientationParam {
     }
 }
 
+/// Pattern on Path's `spacing_measured`: along the path, or the straight distance between
+/// neighbours' starts on it, as a chain's links sit on their pins.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PathSpacingMeasured {
+    /// Along the path (the default).
+    AlongPath,
+    /// In a straight line from each copy's start on the path to the next one's.
+    Straight,
+}
+
 fn path_required(schema: &mut Schema) {
     require(schema, "count");
 }
@@ -2057,9 +2402,9 @@ pub struct PatternPathParams {
     /// First copy index for {i}, default 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_name_start: Option<u64>,
-    /// The features to copy, by name. Used when `bodies` and `components` are left out or empty.
+    /// The features to copy, by name or id. Used when `bodies` and `components` are left out or empty.
     #[serde(default)]
-    pub features: Option<NameList>,
+    pub features: Option<NameOrIdList>,
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
@@ -2068,10 +2413,10 @@ pub struct PatternPathParams {
     #[serde(default)]
     pub components: Option<NameList>,
     /// Exact component placement paths from the root to place again. A new pattern whose paths are
-    /// each the first, root-level placement of a different component is a pattern of those
-    /// components (a timeline feature), unless the active component is placed moved or turned.
-    /// Otherwise they are all placed once, as free placements, and the reply warns. Not with
-    /// `components`.
+    /// each a root-level placement (two of one component too), or all inside one subassembly's first
+    /// placement, none a copy a pattern places, is a pattern of those components (a timeline feature whose copies follow the placements picked),
+    /// unless the active component is placed moved or turned. Otherwise they are all placed once,
+    /// as free placements, and the reply warns. Not with `components`.
     #[serde(default)]
     pub occurrences: Option<Vec<Vec<u64>>>,
     /// The sketch holding the path, by id or name, also given as `sketch`. Not needed when the
@@ -2102,6 +2447,9 @@ pub struct PatternPathParams {
     pub count: Option<NumberExpr>,
     // The handler takes `spacing` when it can read it, else `distance`, and refuses the call
     // when it can read neither; the contract refuses either given in the wrong form.
+    /// Fit the count to the path instead of specifying spacing or distance.
+    #[serde(default)]
+    pub even_spacing: bool,
     /// The step along the path between neighbours. Used before `distance`.
     #[serde(default)]
     pub spacing: Option<LengthExpr>,
@@ -2118,6 +2466,9 @@ pub struct PatternPathParams {
     /// How each copy is turned. Default: identical.
     #[serde(default)]
     pub orientation: Option<PathOrientationParam>,
+    /// How the spacing is measured. Default: along_path.
+    #[serde(default)]
+    pub spacing_measured: Option<PathSpacingMeasured>,
     /// Run along the path from its other end. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
@@ -2165,7 +2516,7 @@ impl JsonSchema for ShellFaces {
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "The faces to open, 1 to 1000 points or face names; or an empty list for a closed hollow body, its void sealed inside.",
+            "description": "The faces to open, 1 to 4096 points or face names; or an empty list for a closed hollow body, its void sealed inside.",
             "anyOf": [{"type": "array", "maxItems": 0}, generator.subschema_for::<FaceRefs>()]
         })
     }
@@ -2235,8 +2586,8 @@ fn neutral_plane<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PlaneParam>, 
     }
 }
 
-/// Tilt faces by an angle about where they meet a neutral plane, so the part comes out of its
-/// mould along the pull direction. One undo step.
+/// Draft faces so the part comes out of its mould along the pull direction. By default,
+/// faces tilt about their intersection with the neutral plane. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_and_neutral_required)]
 pub struct DraftParams {
@@ -2244,15 +2595,23 @@ pub struct DraftParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "FaceRefs")]
     pub faces: Option<FaceRefs>,
-    /// The draft angle.
+    /// The draft angle. Added to the wall's own slope. Tangent draft measures it from the pull
+    /// direction instead, from 0° (the silhouette) up to but excluding 90°.
     pub angle: AngleExpr,
-    /// The neutral plane: the faces keep their size where they cross it.
+    /// The plane where tilted faces keep their size, or where a tangent draft ends.
     #[serde(default, deserialize_with = "neutral_plane")]
     #[schemars(with = "PlaneParam")]
     pub neutral: Option<PlaneParam>,
-    /// The pull direction, [x, y, z]. Default: the neutral plane's normal.
+    /// The pull direction, [x, y, z]. Defaults to the neutral plane's normal.
+    /// Tangent draft allows either direction perpendicular to that plane.
     #[serde(default)]
     pub pull: Option<Direction3>,
+    /// Fill undercuts to the neutral plane with walls tangent to a sphere, an axial ring
+    /// torus or a transverse cylindrical face on a convex extrusion. Changing the angle moves the
+    /// reflect lines where these walls start. Defaults to false.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub tangent: Option<bool>,
     /// The body the faces are on, by name. Default: the body at each face.
     #[serde(default)]
     pub body: Option<String>,
@@ -2373,17 +2732,17 @@ fn thread_steep_flank_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn thread_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    thread_word(d, &["none", "start", "both"], |t| match t {
-        "chamfer" => "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)".to_string(),
-        t => format!("unknown tip `{t}` (none, start or both)"),
+    thread_word(d, &["none", "start", "end", "both"], |t| match t {
+        "chamfer" => "tip `chamfer` is now `both` (every free end), `start` (the start only) or `end` (the far end only)".to_string(),
+        t => format!("unknown tip `{t}` (none, start, end or both)"),
     })
 }
 
 fn thread_tip_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
+        "description": "Chamfered ends, on any thread, cosmetic or modelled: on a shaft a chamfered end as in ISO 4753, the last teeth tapering into the cone; in a hole a countersunk entry. none; start (the end the thread starts from, which must be free: not with an `offset`, which starts the thread inside the face); end (only the far end, which must be free); or both (each free end the thread reaches). A modelled thread's chamfered end is the same cut as a Chamfer of that rim after the Thread: the cone trims the thread's first teeth. Default: none.",
         "type": ["string", "null"],
-        "enum": ["none", "start", "both", null]
+        "enum": ["none", "start", "end", "both", null]
     })
 }
 
@@ -2403,7 +2762,7 @@ fn thread_extent_schema(_: &mut SchemaGenerator) -> Schema {
 /// catalogue's name for one; trimmed, any case), with the handler's message for a name it doesn't
 /// know. Blank text is left out, as the handler leaves it out; a value that isn't text, which the
 /// handler reads as left out, is refused.
-fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+pub(super) fn thread_series<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     match Value::deserialize(d)? {
         Value::Null => Ok(None),
         Value::String(s) if s.trim().is_empty() => Ok(None),
@@ -2439,6 +2798,10 @@ fn continuous_flanks<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
 
 fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "cone_tip")
+}
+
+fn start_on_face<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "start_on_face")
 }
 
 /// Thread's `to_bottom`: true or false, and `null` is left out, with the handler's message.
@@ -2552,8 +2915,10 @@ pub struct ThreadParams {
     #[serde(default)]
     pub form: Option<Value>,
     /// The thread's tolerance class: one the thread service gives the thread on the face's side (a
-    /// shaft's `6g` or `2A`, a hole's `6H` or `2B`). A modelled thread is made at the middle of its
-    /// tolerances; a cosmetic one carries it for drawings.
+    /// shaft's `6g` or `2A`, a hole's `6H` or `2B`). A side whose standard gives it one tolerance
+    /// with no class letter takes it as `internal` or `external` (a G or Rp hole: `internal`); a
+    /// taper thread takes none. A modelled thread is made at the middle of its tolerances; a
+    /// cosmetic one carries it for drawings.
     /// A class the designation writes after the size (`1/4-20 UNC-2A`) is its class too; given
     /// both, they must agree. Blank text is the same as left out. Needs `designation`.
     #[serde(default)]
@@ -2596,13 +2961,13 @@ pub struct ThreadParams {
     #[schemars(schema_with = "thread_tip_schema")]
     pub tip: Option<String>,
     /// A chamfered end's angle to the axis, on any thread, cosmetic or modelled: a shaft's tip, a
-    /// hole's countersunk entry. Default: 45 deg. Only with `tip: start` or `both`.
+    /// hole's countersunk entry. Default: 45 deg. Only with `tip: start`, `end` or `both`.
     #[serde(default)]
     pub chamfer_angle: Option<AngleExpr>,
     /// A chamfered end's depth, radial: on a shaft from the major diameter, in a hole from the
     /// minor. Default for a metric shaft: down to the external minor diameter d3 = d - 1.226869 P
     /// (ISO 724), the largest ISO 4753 allows; for every other thread as far past its root in
-    /// proportion to its depth (1.226869 / 1.082532 of it). Only with `tip: start` or `both`.
+    /// proportion to its depth (1.226869 / 1.082532 of it). Only with `tip: start`, `end` or `both`.
     #[serde(default)]
     pub chamfer_depth: Option<LengthExpr>,
     /// Gone: always refused, with a note. A thread's start runs off its free end, plain or
@@ -2651,6 +3016,14 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub cone_tip: Option<bool>,
+    /// False keeps the start older designs' modelled grooves have, on the world axes; true starts
+    /// the groove on the side of a Cylinder or of an extruded sketch circle on the frame that
+    /// cylinder was built on, round the axis on its y axis and along it at the end its axis starts
+    /// from, so it turns with the part. Any other face, such as an imported one, keeps the start
+    /// on the world axes. Default: true.
+    #[serde(default, deserialize_with = "start_on_face", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub start_on_face: Option<bool>,
     /// A modelled internal thread only (`modeled: true`): at a blind hole's bottom the groove
     /// runs down to the bottom, its last turn trimmed at the bottom's plane, instead of stopping
     /// clear of it. A square end only: not with `ease_out`. Default: false.
@@ -2737,11 +3110,65 @@ pub struct FeatureResult {
     /// split a body into pieces (each with its volume; the first keeps the body's name, #29302).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// How long the feature took to evaluate, in milliseconds.
+    /// How long the feature took to evaluate, in milliseconds; `null` when that is not known (its
+    /// result was taken from a design file that keeps no times, and not evaluated since).
     pub ms: Option<f64>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// A new fillet's or chamfer's edge picks, in the order given: the edge each one took and
+    /// how far the pick was from it. A pick farther off than a five-hundredth of its body's size
+    /// (at least 0.001 mm) is also named in `warning`. Left out by every other feature.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub picks: Vec<PickedEdge>,
+    /// A boundary surface's sides with g1 or g2, `u` before `v`: how the surface meets the faces
+    /// beside each. Left out by every other feature, and where no side has either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sides: Vec<BoundarySide>,
+    /// Why the feature fails to build, when it was kept in its failed state
+    /// (`Session::set_keep_failed_features`, #34504). Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// A fillet or chamfer made with `after` and `allow_errors: true`: the later features it
+    /// broke; empty when it broke none. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broken: Option<Vec<super::edit::BrokenFeature>>,
+}
+
+/// How one side of a boundary surface meets the faces beside it, measured on the surface as built.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BoundarySide {
+    /// The curve: `U1` is the first of `u`, `V2` the second of `v`.
+    pub curve: String,
+    /// The body its edges are on.
+    pub body: String,
+    /// The continuity asked for: g1 or g2.
+    pub continuity: String,
+    /// Each of the curve's edges, as `inspect.continuity` reports a seam at its default stations
+    /// and tolerances: the largest gap, angle and curvature difference, each with its place in the
+    /// world. Of an edge that runs on past the surface's corners, the part between them. `edge` is
+    /// the edge's index in `body`, or with `operation: join` in the joined body, where one edge can
+    /// be several seams.
+    pub edges: Vec<super::surface_analysis::EdgeReport>,
+    /// Edges left out of the measurement.
+    pub skipped: usize,
+    /// Edges that could not be measured.
+    pub unmeasured: usize,
+}
+
+/// Where one edge pick of a fillet or chamfer landed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PickedEdge {
+    /// The point picked.
+    pub pick: [f64; 3],
+    /// The body the edge is on.
+    pub body: String,
+    /// The edge's name (as `model.faces` names its faces); empty when it has none.
+    pub edge: String,
+    /// The edge's index in its body's edge order (as `body_topology` lists them).
+    pub index: usize,
+    /// The distance from the pick to the edge, in mm; `null` where none is measured (a seam).
+    pub distance: Option<f64>,
 }
 
 #[cfg(test)]

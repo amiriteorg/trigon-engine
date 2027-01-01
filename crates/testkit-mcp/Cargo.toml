@@ -1,0 +1,13 @@
+[package]
+name = "solidcraft-testkit-mcp"
+description = "The app's own MCP server for tests of the agent chat that run without the desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+solidcraft-mcp = { workspace = true }

@@ -69,7 +69,10 @@ impl crate::Ahead {
             .filter(|b| named.is_empty() || named.iter().any(|n| n == "*" || *n == b.name))
             .filter(|b| !b.body.is_mesh())
             .collect();
-        if !tools.is_empty() && !tools.iter().any(|t| candidates.iter().any(|b| t.body.meets(&b.body).unwrap_or(true))) {
+        // A body named in another component is stored in that component's own frame, not the
+        // tool's: only the Join, which places it, can tell whether they meet (#32041).
+        let elsewhere = !named.is_empty() && candidates.iter().any(|b| s.doc.model_body_component(b) != s.active_component);
+        if !elsewhere && !tools.is_empty() && !tools.iter().any(|t| candidates.iter().any(|b| t.body.meets(&b.body).unwrap_or(true))) {
             join.stop();
             return (Some(Addition::Apart), None);
         }
@@ -107,7 +110,10 @@ impl Joining {
         let spawned = std::thread::Builder::new().name("join ahead".into()).spawn(move || {
             let stop = s.stop.clone();
             let after = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                stop.within(|| solidcraft_doc::progress::watch(watching, || s.preview_in_place(&joined, None).ok().map(|(after, _)| after)))
+                let runs_on = s.doc.runs_on.clone();
+                runs_on.run(|| {
+                    stop.within(|| solidcraft_doc::progress::watch(watching, || s.preview_in_place(&joined, None).ok().map(|(after, _)| after)))
+                })
             }))
             .ok()
             .flatten();

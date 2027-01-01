@@ -29,9 +29,12 @@ pub use cad_mesh::DisplayPlan;
 /// A body's display plan as plain data: what a kernel's display plan hands the application, which
 /// it reads through [`DisplayPlan`] and gives back to the kernel to evaluate or move.
 pub use cad_mesh::TessPlan;
-/// The display mesh and the tolerance a mesher is asked for (`cad-mesh`), named here so a build
-/// with no kernel crate has them.
-pub use cad_mesh::{Mesh, MeshTolerance};
+/// The display mesh, the tolerance a mesher is asked for and the display mesh's facet angle
+/// (`cad-mesh`), named here so a build with no kernel crate has them.
+pub use cad_mesh::{DISPLAY_ANGLE, Mesh, MeshTolerance};
+/// Display paths on a body's faces and the mesh with them (`cad-mesh`), named here so a build
+/// without solidcore has them.
+pub use cad_mesh::{DisplayGuide, DisplayGuidePoint, GuidedMesh};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
 pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -39,6 +42,9 @@ pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.
 pub use solidcore_record as record;
+/// A weld bead operation's plain values (`solidcore-weld-values`), named here so a build without
+/// solidcore has them.
+pub use solidcore_weld_values as bead_values;
 
 pub mod affine;
 pub mod asked;
@@ -62,23 +68,32 @@ pub mod faces;
 pub mod fit;
 pub mod foot_blend;
 pub mod forms;
+pub mod fuzz;
+pub mod handover;
 pub mod hatch;
+pub mod heal_preference;
 pub mod held;
 pub mod history;
 pub mod hlr;
 pub mod import;
+pub mod import_records;
 pub mod kernel_case;
 pub mod lines;
 pub mod look;
 pub mod measure;
+pub mod mesh_export;
 pub mod mesh_fit;
 pub mod modelling;
 pub mod nets;
+/// The values of the operations kernel-api's families do not hold yet, in every build.
+pub mod op_values;
 pub mod picks;
 pub mod pipe;
+pub mod place;
 pub mod planar;
 pub mod points;
 pub mod probe;
+pub mod profile;
 pub mod profiles;
 pub mod projection;
 pub mod pull_side;
@@ -89,10 +104,12 @@ pub mod rigor;
 pub mod route;
 pub mod runtime;
 pub mod sections;
+pub mod step_export;
 pub mod sweep;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+pub mod tspline;
 pub mod validation;
 pub mod watch;
 
@@ -107,40 +124,50 @@ pub use error::KernelError;
 pub use exact::{ExactAssembled, ExactBody, ExactBound, ExactEdge, ExactExported, ExactFace, ExactHistory, ExactKind, ExactUse};
 pub use exchange::{Exchange, RecordMarks, StepCrossing, StepRefused, ids_from_marks, set_step_crossing, step_crossing};
 pub use foot_blend::FootBlends;
+pub use handover::{DefinitionKind, HandedOver, Item, NeutralBody, NotKept, NotKeptReason, neutral};
 pub use held::{Certainty, Rigor};
 pub use held::{
-    ChainAngles, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldCurve, HeldCurveKind, HeldEdge, HeldFace, HeldHistory, HeldKernel, HeldLoop,
-    HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldRegion, HeldShell, HeldSplitTool, HeldSurface, HeldTopology, Imported, RadiusLaw, RunOnColumn,
-    StoredBody, Validity,
+    ChainAngles, EdgeDatum, EdgeExact, EdgeTaper, FaceExact, HeldBody, HeldClosedLoftSection, HeldCurve, HeldCurveKind, HeldEdge, HeldFace,
+    HeldHistory, HeldKernel, HeldLoop, HeldMass, HeldMesh, HeldMorph, HeldPlane, HeldPrismEnds, HeldQueries, HeldRayPick, HeldRegion, HeldShell,
+    HeldSplitTool, HeldSurface, HeldToNextEnd, HeldTopology, HeldWall, Imported, RadiusLaw, RunOnColumn, StoredBody, Validity,
 };
 pub use import::{
-    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind,
-    LeftOut, StepImport, StepMetadata, StepNode,
+    FileMaterial, HealedBody, ImportCheckProgress, ImportCheckRun, ImportCheckStage, ImportCheckWait, ImportHeals, ImportIssue, ImportReport,
+    ImportedBody, IssueKind, LeftOut, PartShape, StepImport, StepMetadata, StepNode,
 };
+pub use import_records::{ImportRecords, NativeRecordBody, RecordBody, RecordMesh, RecordsDigest, SharedRecords, StepReadMode};
 pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides,
-    SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferCorner, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, FirstFace, FurtherSide, Modelling,
+    OffsetCorners, OffsetKeptApart, OffsetsCross, OneCurve, OtherThere, Primitive, RevolveSides, ShortSides, SpaceSeg, SplitTool, SweptCurve, Taper,
+    ThickWall, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
-pub use picks::{CylinderFace, EdgeCircle, FacePicks};
+pub use picks::{CylinderFace, EdgeCircle, EndOpening, FacePicks};
+pub use place::{Note, Place, PlaceOn};
 pub use planar::{Planar, PlanarRefused};
 pub use points::{ClassifiedPoint, Distance, PointNormalFace, PointSetSummary, Points, PointsRefused, UnitNormal};
 pub use probe::{BodyProbe, PointMaterial, ProbeHit, Probes, SplineNet, WallQuery, WallRun, WallScan, WallVerdict};
 pub use profiles::{ProfileCurve, ProfileRefused, Profiles};
 pub use projection::{ProjectionRefused, Projections};
-pub use query::{FaceHit, FaceSurfaceSample, MembersClosest, OutlineStretch, Queries, QueryRefused, SurfacePoint, TrimmedFace};
-pub use refusals::{CallError, CheckFailure, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, RepairRefusal};
-pub use regions::{PlanarFaceOn, PlaneDirection, RegionPlace, Regions};
+pub use query::{
+    AreaPart, AreaPlace, AreaSample, AreaSamples, BodyQueries, FaceHit, FaceSurfaceSample, MembersClosest, OffsetWall, OutlineStretch, Queries,
+    QueryRefused, SurfacePoint, TouchingFace, TrimmedFace, WallLimits, WallRelation, WallSide,
+};
+pub use refusals::{
+    CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
+};
+pub use regions::{ParallelFace, ParallelFaces, PlanarFaceOn, PlaneDirection, RegionPlace, Regions, SectionRegion};
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
-pub use sweep::{Helix, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation};
+pub use sweep::{Helix, PATH_JOIN, PathSpan, PointPath, PointPiece, RailFit, SpaceBezier, SweepOptions, SweepOrientation, SweepStation};
 pub use tessellate::{PlanarFill, TessRefused, Tessellate};
 pub use threads::Threads;
 pub use topology::{FaceLoop, Topologies, TopologyCounts};
+pub use tspline::{TSplineError, TSplines};
 
 /// A kernel's stable name: what build features, the support matrix and reports call it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -243,6 +270,9 @@ pub enum OpKind {
     Measure,
     /// A source triangle mesh fitted as a solid, and a damaged one repaired ([`MeshFit`]).
     MeshFit,
+    /// T-splines: cages built, read, split and merged, and their sheets ([`TSplines`]).
+    #[serde(rename = "tsplines")]
+    TSplines,
 }
 
 impl OpKind {
@@ -286,6 +316,7 @@ impl OpKind {
         OpKind::Datum,
         OpKind::Measure,
         OpKind::MeshFit,
+        OpKind::TSplines,
     ];
 
     /// The operation's stable name, as the support matrix and route files spell it.
@@ -329,6 +360,7 @@ impl OpKind {
             OpKind::Datum => "datum",
             OpKind::Measure => "measure",
             OpKind::MeshFit => "mesh_fit",
+            OpKind::TSplines => "tsplines",
         }
     }
 
@@ -386,7 +418,8 @@ pub enum BackendError {
         /// The largest size that builds, where the kernel names one.
         largest: Option<f64>,
     },
-    /// No room: an inward offset leaves none, walls touch, a wall folds.
+    /// No room: an inward offset leaves none, walls touch, a wall folds. A round or chamfer too
+    /// large for its faces is [`BackendError::TooLarge`], whose size the user is offered.
     #[error("{why}")]
     NoRoom {
         /// Where there was no room, in words.
@@ -403,6 +436,9 @@ pub enum BackendError {
     /// The operation failed for a reason the kernel doesn't sort into the kinds above.
     #[error("{0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet.
+    #[error("{0}")]
+    ContactUndecided(String),
     /// Stopped by the cancel token.
     #[error("{0} cancelled")]
     Cancelled(String),
@@ -412,6 +448,51 @@ pub enum BackendError {
     /// A record the kernel's own form can't hold, or a form that doesn't export as a record.
     #[error("{0}")]
     Exchange(String),
+    /// Another of these errors, in the same words, with where it happened. Code that asks for an
+    /// error's kind asks [`BackendError::kind`], or it misses the one in here.
+    #[error("{error}")]
+    Located {
+        /// The error itself.
+        error: Box<BackendError>,
+        /// Where: empty where the kernel doesn't know. A cancel or a caught panic has no place.
+        at: Vec<Place>,
+    },
+}
+
+impl BackendError {
+    /// The error itself, without its place ([`BackendError::Located`]): what to match a kind on.
+    #[must_use]
+    pub fn kind(&self) -> &BackendError {
+        let mut kind = self;
+        while let BackendError::Located { error, .. } = kind {
+            kind = error;
+        }
+        kind
+    }
+
+    /// [`BackendError::kind`] by value.
+    #[must_use]
+    pub fn into_kind(self) -> BackendError {
+        let mut kind = self;
+        while let BackendError::Located { error, .. } = kind {
+            kind = *error;
+        }
+        kind
+    }
+
+    /// Where it happened, the first place the one to show first; empty where the kernel doesn't
+    /// know.
+    #[must_use]
+    pub fn places(&self) -> &[Place] {
+        let mut error = self;
+        while let BackendError::Located { error: inner, at } = error {
+            if !at.is_empty() {
+                return at;
+            }
+            error = inner;
+        }
+        &[]
+    }
 }
 
 /// One kernel, as SolidCraft uses it, implemented by its adapter.

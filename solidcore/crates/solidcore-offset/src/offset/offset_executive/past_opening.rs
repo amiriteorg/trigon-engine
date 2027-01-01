@@ -8,6 +8,7 @@
 //! | [`cavity`] | none |
 //! | `passes_opening` (private) | none |
 //! | `sides` (private) | none |
+//! | `side_cavity` (private) | none |
 //!
 //! **The event.** The open faces lie on a plane P, the body reaches past P, and a concave
 //! edge E on the body's side of P, parallel to P, is the side towards P of a plane face
@@ -24,8 +25,8 @@
 //! **How it is decided** (`passes_opening`), before anything is offset. Every open face
 //! lies on one plane P and no other face of the body does (one facing as the opening
 //! would be a second opening, one facing the other way an underside on P); the body
-//! reaches past P. The two-sided cut requires faces passing through P (each hull reaching
-//! beyond has a vertex on the body's side) or sharing such a face's surface (the
+//! reaches past P, and only in faces that pass through it (each face whose hull reaches
+//! beyond has a vertex on the body's side) or lie on the surface of one that does (the
 //! piece a seam splits off): no other face lies wholly beyond, where its inset could come
 //! back through P under the near side's cavity; E is concave, its hull points lie at one
 //! height over P within the tolerance, and no hull point of N1 is nearer P, so N1's
@@ -41,24 +42,18 @@
 //! body's side at the faces that hold the opening, the far side at the cut. Each side
 //! lies on one side of its opening, so an inset face that passes P is cut there by the
 //! merge (`piecewise_merge` intersects an open face with a neighbour whose offset passes
-//! through its plane) and its part beyond bounds no region. The two cavities are united:
-//! where both reach P, their faces on it meet and go. The shell's difference takes the
-//! input as it is.
-//!
-//! **An inset wholly beyond P.** A cylinder parallel to P whose axis is at depth d,
-//! with r - wall < d < r, still has a closed cavity but no longer meets P. The cut
-//! at P leaves a cap on the near side which has no inset at all. In that case recover
-//! the base by cutting one wall inside P (past the cap) and extending the cut back
-//! to P. Accept the decomposition only if the base united with the original capped
-//! cylinders has empty symmetric difference with the input. Inset each solid on its
-//! own supports and unite the cavities, keeping disconnected components.
+//! through its plane) and its part beyond bounds no region. Before its inset each side's
+//! seams are turned clear of the features on its rims (`side_cavity`): the cut gives a side
+//! rims the whole body's turn did not see. The two cavities are united: where both reach P,
+//! their faces on it meet and go. The shell's difference takes the input as it is.
 //!
 //! **Where it declines** (`None`: the ordinary offset of the whole body runs, and says
 //! why a shell is refused). No event is proved; the cut leaves a side that is no solid or
-//! has no face on P; a side's inset is refused or leaves no cavity; or the united cavity
-//! keeps a face on P that faces the body's side. Such a face is the far side's cavity
-//! ending on P under material whose own inset left no cavity there: a wall thinner than
-//! the one asked for, which a face of the body's side close to P makes (the far side's
+//! has no face on P; a side cannot be read or copied for its seams' turn (a turn that fails
+//! leaves that face's seam where it was), or its inset is refused or leaves no cavity; or the
+//! united cavity keeps a face on P that faces the body's side. Such a face is the far side's
+//! cavity ending on P under material whose own inset left no cavity there: a wall thinner
+//! than the one asked for, which a face of the body's side close to P makes (the far side's
 //! inset does not know that face).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by
@@ -68,20 +63,17 @@ use super::cancel::privately;
 use super::clip::{cutter_beyond, edge_hull, face_hull, projection};
 use super::consumed::{plane, Plane};
 use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
+use super::step_gaps::LoopGaps;
 use super::{isolated, reach};
-use crate::boolean::api_brep::{boolean, boolean_difference, boolean_intersection, boolean_union};
-use crate::error::Result;
-use crate::geom::a_object::BooleanOperation;
-use crate::geom::axis2_placement::Axis2Placement;
+use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+use crate::error::{ignored, Result};
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
-use crate::offset::offset_faces::OffsetFacesExecutive;
-use crate::offset::thin_features::{boss_cylinder, TANGENT_DEG};
-use crate::primitive::api_primitives::create_cylinder_on;
+use crate::offset::shell_seams::{seams_clear_of_loops, Clearance};
+use crate::offset::thin_features::TANGENT_DEG;
 use crate::query::api_queries::face_normal_at_vertex;
-use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edge;
@@ -95,7 +87,7 @@ const OP: &str = "offset::offset_executive::past_opening";
 /// (`Some(false)`); `None` for a face on another plane or surface. The normals are unit
 /// vectors, parallel where their cross product is rounding; the face's plane is on `p`
 /// where its origin is, within `tolerance`.
-fn on_plane(b: &Brep, f: FaceId, p: Plane, tolerance: f64) -> Result<Option<bool>> {
+pub(super) fn on_plane(b: &Brep, f: FaceId, p: Plane, tolerance: f64) -> Result<Option<bool>> {
     let Some(q) = plane(b, f)? else {
         return Ok(None);
     };
@@ -109,7 +101,7 @@ fn on_plane(b: &Brep, f: FaceId, p: Plane, tolerance: f64) -> Result<Option<bool
 
 /// The plane of the opening: the open faces' plane, facing out of the body, where every
 /// face of `open` lies on it and no other face of `b` does.
-fn opening_plane(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<Option<Plane>> {
+pub(super) fn opening_plane(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<Option<Plane>> {
     let Some(p) = open.first().map(|&f| plane(b, f)).transpose()?.flatten() else {
         return Ok(None);
     };
@@ -268,7 +260,7 @@ fn inset_passes(
     if eu2::is_convex_radial_sector(k, b, used, 5, false, TANGENT_DEG)? {
         return Ok(false);
     }
-    let Some(inset) = inset_surface(k, b, n2, wall)? else {
+    let Some(inset) = inset_surface(k, b, n2, wall, b.tolerance())? else {
         return Ok(false);
     };
     let (Some(v), Some(outer)) = (edge::start_vertex(b, e)?, face2::outer_faceuse(b, n2)?) else {
@@ -284,17 +276,11 @@ fn inset_passes(
 /// measurement copy, made once the body is known to reach past the plane: reading an
 /// edge's sector and a vertex's normal may build UV points, which the ordinary offset
 /// must not inherit where the construction declines.
-fn passes_opening(
-    k: &Kernel,
-    b: &Brep,
-    open: &[FaceId],
-    wall: f64,
-) -> Result<Option<(Plane, Vec<CylindricalBoss>)>> {
+fn passes_opening(k: &Kernel, b: &Brep, open: &[FaceId], wall: f64) -> Result<Option<Plane>> {
     let Some(p) = opening_plane(k, b, open)? else {
         return Ok(None);
     };
-    let bosses = separating_bosses(k, b, p, wall)?;
-    if bosses.is_empty() && !reaches_past(k, b, open, p)? {
+    if !reaches_past(k, b, open, p)? {
         return Ok(None);
     }
     let mut probe = b.clone_standing_for_self_keeping_definitions()?;
@@ -309,7 +295,7 @@ fn passes_opening(
         if inset_passes(k, &mut probe, e, [a, c], p, wall)?
             || inset_passes(k, &mut probe, e, [c, a], p, wall)?
         {
-            return Ok(Some((p, bosses)));
+            return Ok(Some(p));
         }
     }
     Ok(None)
@@ -318,7 +304,10 @@ fn passes_opening(
 /// Runs `f` and hands the kernel's `doing_boolean` back as it came: a Boolean leaves it set
 /// on its error exits (`OffsetExecutive::shell_brep` in `p2.rs` hands it back for that), and a
 /// declined construction must leave the ordinary offset the kernel it would have had.
-fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Result<T> {
+pub(in crate::offset) fn as_it_came<T>(
+    k: &mut Kernel,
+    f: impl FnOnce(&mut Kernel) -> Result<T>,
+) -> Result<T> {
     let doing_boolean = k.context.doing_boolean();
     let result = f(k);
     k.context.set_doing_boolean(doing_boolean);
@@ -327,256 +316,93 @@ fn as_it_came<T>(k: &mut Kernel, f: impl FnOnce(&mut Kernel) -> Result<T>) -> Re
 
 /// One side of the opening's plane: the part of the body there, and its faces on the
 /// plane, which its inset keeps open.
-struct Side {
-    part: Brep,
-    open: Vec<FaceId>,
+pub(super) struct Side {
+    pub(super) part: Brep,
+    pub(super) open: Vec<FaceId>,
 }
 
 /// `b` cut at `p`: its part on the body's side with the faces on `p` that face as the
-/// opening, and its part beyond with the faces on `p` that face the other way (the
-/// cut). `None` where a cut is not made, or leaves a part that is no solid or has no
-/// such face.
-fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
-    let mut parts = Vec::new();
-    for beyond in [false, true] {
-        let Some(cutter) = cutter_beyond(k, b, p)? else {
-            return Ok(None);
-        };
-        let whole = b.clone_standing_for_self_keeping_definitions()?;
-        let cut = as_it_came(k, |k| {
-            privately(k, |k| {
-                if beyond {
-                    boolean_intersection(k, whole, cutter)
-                } else {
-                    boolean_difference(k, whole, cutter)
-                }
-            })
-        });
-        let mut part = match cut {
-            Ok(part) => part,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(None),
-        };
-        part.refresh_cached_topology();
-        if !is_manifold_solid(&part)? {
-            return Ok(None);
-        }
-        let mut open = Vec::new();
-        for f in bp1::faces(&part, None)? {
-            if on_plane(&part, f, p, part.tolerance())? == Some(!beyond) {
-                open.push(f);
-            }
-        }
-        if open.is_empty() {
-            return Ok(None);
-        }
-        parts.push(Side { part, open });
-    }
-    Ok(<[Side; 2]>::try_from(parts).ok())
-}
-
-/// A cylinder running along the opening plane, bounded by two normal caps.
-struct CylindricalBoss {
-    frame: Axis2Placement,
-    radius: f64,
-    length: f64,
-}
-
-impl CylindricalBoss {
-    fn solid(&self, k: &mut Kernel, wall: f64) -> Result<Brep> {
-        let mut frame = self.frame;
-        frame.set_origin(frame.origin() + frame.z_axis() * wall);
-        create_cylinder_on(k, &frame, self.radius - wall, self.length - 2.0 * wall)
-    }
-}
-
-/// Candidate protrusions for the decomposition. A rib centred on P can also
-/// project beyond it, but only a detached inset calls for a different cut.
-/// The cap planes, not the untrimmed surface domain, give the axial extent.
-fn separating_bosses(k: &Kernel, b: &Brep, p: Plane, wall: f64) -> Result<Vec<CylindricalBoss>> {
-    let tol = b.tolerance();
-    let mut found: Vec<CylindricalBoss> = Vec::new();
-    let mut detached = false;
-    for f in bp1::faces(b, None)? {
-        k.check_cancelled(OP)?;
-        let Some((origin, axis, radius)) = boss_cylinder(k, b, f)? else {
-            continue;
-        };
-        if axis.dot(p.normal).abs() > gamma(64) || radius <= wall + tol {
-            continue;
-        }
-        let (mut lower, mut upper) = (None, None);
-        for edge in face4::edges(b, f, None, false, None)? {
-            for g in edge::faces(b, edge, None)? {
-                let Some(cap) = plane(b, g)? else { continue };
-                if cap.normal.cross(axis).length() > gamma(64) {
-                    continue;
-                }
-                let position = (cap.origin - origin).dot(axis);
-                if cap.normal.dot(axis) > 0.0 {
-                    upper = Some(position);
-                } else {
-                    lower = Some(position);
-                }
-            }
-        }
-        let (Some(a), Some(z)) = (lower, upper) else {
-            continue;
-        };
-        let length = z - a;
-        if length <= 2.0 * wall + tol {
-            continue;
-        }
-        // Bound depth along the entire trimmed axis, including any drift
-        // from the rounding of nominally parallel directions.
-        let base = origin + axis * a;
-        let (low, high) = projection(base, p.origin, p.normal);
-        let (end_low, end_high) = projection(origin + axis * z, p.origin, p.normal);
-        let (lo, hi) = (low.min(end_low), high.max(end_high));
-        let apart = lo > radius - wall + tol && hi < radius - tol;
-        if !(apart || (lo >= -tol && hi <= tol)) {
-            continue;
-        }
-        // A seam can split one side into two faces with the same caps.
-        if found.iter().any(|c| {
-            (c.frame.origin() - base).length() <= tol
-                && (c.radius - radius).abs() <= tol
-                && c.frame.z_axis().dot(axis) > 0.0
-                && c.frame.z_axis().cross(axis).length() <= gamma(64)
-                && (c.length - length).abs() <= tol
-        }) {
-            continue;
-        }
-        let Some(SurfaceKind::Cone(c)) = b.face(f)?.surface.as_ref().map(Surface::kind) else {
-            continue;
-        };
-        let mut frame = *c.rev().position();
-        frame.set_origin(base);
-        found.push(CylindricalBoss {
-            frame,
-            radius,
-            length,
-        });
-        detached |= apart;
-    }
-    if !detached {
-        found.clear();
-    }
-    Ok(found)
-}
-
-/// Recover the base and verify the split before offsetting. Other features
-/// in the cut strip may prevent the adjacent faces from continuing to P or
-/// change their trims. In either case the proposed split must be declined.
-fn separated(
-    k: &mut Kernel,
-    b: &Brep,
-    p: Plane,
-    options: ShellOptions,
-    bosses: &[CylindricalBoss],
-) -> Result<Option<Brep>> {
-    let wall = -options.offset.distance;
-    let cut = Plane {
-        origin: p.origin - p.normal * wall,
-        ..p
-    };
-    let Some(cutter) = cutter_beyond(k, b, cut)? else {
+/// opening, or (`beyond`) its part beyond with the faces on `p` that face the other way (the
+/// cut). `None` where the cut is not made, or leaves a part that is no solid or has no such
+/// face.
+pub(super) fn side(k: &mut Kernel, b: &Brep, p: Plane, beyond: bool) -> Result<Option<Side>> {
+    let Some(cutter) = cutter_beyond(k, b, p)? else {
         return Ok(None);
     };
     let whole = b.clone_standing_for_self_keeping_definitions()?;
-    let mut part = boolean_difference(k, whole, cutter)?;
+    let cut = as_it_came(k, |k| {
+        privately(k, |k| {
+            if beyond {
+                boolean_intersection(k, whole, cutter)
+            } else {
+                boolean_difference(k, whole, cutter)
+            }
+        })
+    });
+    let mut part = match cut {
+        Ok(part) => part,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
     part.refresh_cached_topology();
     if !is_manifold_solid(&part)? {
         return Ok(None);
     }
-    let opening = |k: &Kernel, part: &Brep, at: Plane| -> Result<Vec<FaceId>> {
-        let mut open = Vec::new();
-        for f in bp1::faces(part, None)? {
-            k.check_cancelled(OP)?;
-            if on_plane(part, f, at, part.tolerance())? == Some(true) {
-                open.push(f);
-            }
+    let mut open = Vec::new();
+    for f in bp1::faces(&part, None)? {
+        if on_plane(&part, f, p, part.tolerance())? == Some(!beyond) {
+            open.push(f);
         }
-        Ok(open)
-    };
-    let open = opening(k, &part, cut)?;
-    if open.is_empty() {
-        return Ok(None);
     }
-    OffsetFacesExecutive::new().offset_faces(k, &mut part, &open, wall)?;
-    let open = opening(k, &part, p)?;
-    if open.is_empty() || !is_manifold_solid(&part)? {
-        return Ok(None);
-    }
-    // Check both containment directions, including the hidden parts of the
-    // cylinders. Comparing volumes alone would miss compensating changes.
-    let mut rebuilt = part.clone_standing_for_self_keeping_definitions()?;
-    for c in bosses {
-        k.check_cancelled(OP)?;
-        let cylinder = c.solid(k, 0.0)?;
-        rebuilt = boolean_union(k, rebuilt, cylinder)?;
-    }
-    let source = b.clone_standing_for_self_keeping_definitions()?;
-    let check = boolean(k, source, rebuilt, BooleanOperation::ExclusiveOr)?;
-    if bp1::num_faces(&check.result) != 0 {
-        return Ok(None);
-    }
-    let mut cavity = isolated::private_cavity(k, &mut part, options, &open)?;
-    for c in bosses {
-        k.check_cancelled(OP)?;
-        let inset = c.solid(k, wall)?;
-        cavity = boolean_union(k, cavity, inset)?;
-    }
-    Ok(Some(cavity))
+    Ok((!open.is_empty()).then_some(Side { part, open }))
 }
 
-/// Offset the two sides at P when their cavities still meet there.
-fn inset_sides(
-    k: &mut Kernel,
-    source: &Brep,
-    p: Plane,
-    options: ShellOptions,
-) -> Result<Option<Brep>> {
-    let Some(parts) = sides(k, source, p)? else {
+/// Both sides of `b` cut at `p` ([`side`]), the body's first.
+fn sides(k: &mut Kernel, b: &Brep, p: Plane) -> Result<Option<[Side; 2]>> {
+    let Some(near) = side(k, b, p, false)? else {
         return Ok(None);
     };
-    let mut united = None;
-    let declined = |r: Result<Brep>| -> Result<Option<Brep>> {
-        match r {
-            Ok(made) => Ok(Some(made)),
-            Err(e) if e.is_unported_or_cancelled() => Err(e),
-            Err(_) => Ok(None),
-        }
-    };
-    for Side {
-        mut part,
-        open: kept,
-    } in parts
-    {
-        let Some(mut made) = declined(as_it_came(k, |k| {
-            isolated::private_cavity(k, &mut part, options, &kept)
-        }))?
-        else {
-            return Ok(None);
-        };
-        made.refresh_cached_topology();
-        if !is_manifold_solid(&made)? {
-            return Ok(None);
-        }
-        united = match united {
-            None => Some(made),
-            Some(first) => {
-                let Some(both) = declined(as_it_came(k, |k| {
-                    privately(k, |k| boolean_union(k, first, made))
-                }))?
-                else {
-                    return Ok(None);
-                };
-                Some(both)
-            }
-        };
+    Ok(side(k, b, p, true)?.map(|far| [near, far]))
+}
+
+/// `r` where it is made, `None` where its step is refused for a reason of its own: the
+/// construction declines then. A cancellation, or an unported step, stays an error.
+pub(super) fn declined(r: Result<Brep>) -> Result<Option<Brep>> {
+    match r {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
     }
-    Ok(united)
+}
+
+/// The private cavity of one side (module docs, "What is built"). The seams of the side's
+/// cones, cylinders, spheres and surfaces of revolution are first turned clear of the
+/// features that break their rims, and its seam splits joined ([`Clearance::Features`], the
+/// turn the shell's own retry makes on the whole body, `shell_with_rim_clearance` in
+/// `p2.rs`): the cut gives the side rims on P that the whole body does not have, and the
+/// seams were placed for the whole body. The turn is made every time, not tried after a
+/// refusal: the cut is the event that calls for it. With the whole body's seams, the inset of
+/// the body's side of solidcore#3454's part (a cylinder joined across a notch's end wall) was
+/// refused at walls 0.375 to 0.62 mm ("the offset of face 4 leaves a gap"); with its own it
+/// builds. The turned faces are the side's, from which only the cavity is made, so nothing is
+/// turned back.
+///
+/// # Errors
+///
+/// A refusal of the inset or of the turn, a cancellation or an unported step.
+pub(super) fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Brep> {
+    let Side { mut part, open } = side;
+    k.check_cancelled(OP)?;
+    // privately, as the cut that made the side: a turn is an edit (`p3::edit_brep`), and no
+    // application is to see edits of a side that may still be declined
+    // (a turn that failed leaves its face's seam where it was; the faces are the side's, not
+    // the input's, so the shell's seam report has nowhere to name them)
+    privately(k, |k| {
+        seams_clear_of_loops(k, &mut part, &open, Clearance::Features)
+    })?;
+    as_it_came(k, |k| {
+        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
+    })
 }
 
 /// The cavity of the inset shell of `source` (`open` kept, `options` inward) where an
@@ -602,20 +428,34 @@ pub(super) fn cavity(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => None,
     };
-    let Some((p, bosses)) = decided else {
+    let Some(p) = decided else {
         return Ok(None);
     };
-    let united = if bosses.is_empty() {
-        inset_sides(k, source, p, options)?
-    } else {
-        match as_it_came(k, |k| {
-            privately(k, |k| separated(k, source, p, options, &bosses))
-        }) {
-            Ok(made) => made,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => None,
-        }
+    let Some(parts) = sides(k, source, p)? else {
+        return Ok(None);
     };
+    let mut united: Option<Brep> = None;
+    for side in parts {
+        let Some(mut made) = declined(side_cavity(k, side, options))? else {
+            return Ok(None);
+        };
+        made.refresh_cached_topology();
+        if !is_manifold_solid(&made)? {
+            return Ok(None);
+        }
+        united = match united {
+            None => Some(made),
+            Some(first) => {
+                let Some(both) = ignored(as_it_came(k, |k| {
+                    privately(k, |k| boolean_union(k, first, made))
+                }))?
+                else {
+                    return Ok(None);
+                };
+                Some(both)
+            }
+        };
+    }
     let Some(mut united) = united else {
         return Ok(None);
     };

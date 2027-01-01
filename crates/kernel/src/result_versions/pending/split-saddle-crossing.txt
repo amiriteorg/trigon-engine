@@ -1,1 +1,0 @@
-split: surface intersections through a saddle keep the crossing branch free of false cusps when the normal cross product reverses (T-69)
