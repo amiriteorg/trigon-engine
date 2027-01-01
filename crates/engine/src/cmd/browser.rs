@@ -9061,6 +9061,19 @@ mod tests {
         assert!(warning.contains("`round(3*w)` of Rounded;") && !warning.contains("Box"), "{r}");
     }
 
+    /// A count that adds nothing to a length now adds one in the design's unit later: the reply names the length.
+    #[test]
+    fn a_length_that_a_count_changes_later_is_named_when_the_design_units_change() {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "2 in"}));
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+        run(&mut s, "solid.box", json!({"length": "w + (n - 1)", "width": "w * n", "height": "max(w - 1 in, 0)", "name": "Box"}));
+        let r = run(&mut s, "document.units", json!({"units": "mm"}));
+        let warning = r["warning"].as_str().unwrap_or_default();
+        assert!(warning.contains(": `w + (n - 1)` of Box;"), "{r}");
+    }
+
     /// #43637: an equation curve whose plain numbers are lengths follows the design's unit, and the reply names its
     /// sketch. One whose lengths have a unit, are parameters, or were marked with a unit as it was pasted is not named.
     #[test]

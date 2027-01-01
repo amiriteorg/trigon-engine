@@ -13,8 +13,10 @@ use std::collections::BTreeMap;
 
 use crate::DocError;
 
+mod part;
 pub mod scad;
 mod spread;
+use part::{Grammar, Part};
 pub use spread::Spread;
 
 /// What reading an expression gives.
@@ -1001,20 +1003,35 @@ pub fn is_literal(s: &str) -> bool {
 /// `e`'s value when it means the same whatever unit the design is in, `None` when a number in it
 /// is read as a length, an area or a volume without a unit of its own (`max(w, 1)`, `n + 1 mm`
 /// with `n` a count). This is so for every value of the parameters: both branches of an `if`
-/// count, and so does a number that makes no difference now. A result without a unit is the
-/// caller's to read.
+/// count, and so does a number that makes no difference now (`w + (n - 1)` with `n` 1). A result
+/// without a unit is the caller's to read.
 pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
     let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
-    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
-    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
-    for count in [1.0, 0.5, 2.0] {
-        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
-        if eval_with(e, &counted).is_ok() {
-            eval_with_defaults(e, &counted, unknown).ok()?;
-            break;
-        }
-    }
+    unit_for_any(e, lookup, None, unknown).ok()?;
     eval_with_defaults(e, lookup, unknown).ok()
+}
+
+/// The unit `e` comes to whatever its names stand for, as a 1 in that unit, or a 0 where `e` is 0
+/// for all of them. `lookup` and `members` give each name a value, of which only the unit counts
+/// ([`Part`]), so it doesn't matter that `e` has no value at some. Refused where two units don't go
+/// together, where the unit depends on a value (`w ^ n`) and, with a default that is NaN, where a plain
+/// number would be read in that default.
+pub fn unit_for_any(
+    e: &str,
+    lookup: &dyn Fn(&str) -> Result<Value, DocError>,
+    members: Option<&dyn Fn(&str, &str) -> Result<Value, DocError>>,
+    defaults: Defaults,
+) -> Result<Value, DocError> {
+    let name = |name: &str| lookup(name).map(Part::named);
+    let Some(members) = members else { return parse(e, &name, None, defaults).map(Part::unit) };
+    parse(e, &name, Some(&|point: &str, of: &str| members(point, of).map(Part::named)), defaults).map(Part::unit)
+}
+
+/// Whether `e` is an expression made of the names that `known` has (and of points' coordinates), with a
+/// value or without, and no other text.
+pub fn is_expression(e: &str, known: &dyn Fn(&str) -> bool) -> bool {
+    let name = |name: &str| if known(name) { Ok(Grammar) } else { Err(DocError::Expr(format!("unknown parameter `{name}`"))) };
+    parse(e, &name, Some(&|_: &str, _: &str| Ok(Grammar)), Defaults::default()).is_ok()
 }
 
 /// Is the expression a bare number without a unit, like `20`, `-1.5` or `2,5`? A leading `=` only marks
@@ -2257,6 +2274,76 @@ mod tests {
             "round(w)",
         ] {
             assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+    }
+
+    /// What a name stands for now says nothing of what it can stand for: a count that is 1 makes `n - 1` a 0,
+    /// which is 0 in every unit, and a root of what is below 0 has no value at all.
+    #[test]
+    fn a_unit_is_needed_for_any_value_of_the_names() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(1.0)),
+            "n" => Ok(Value::num(1.0)),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for e in [
+            "w + (n - 1)",
+            "w + gt(n, 5)",
+            "w * 2 + min(n - 1, 0)",
+            "max(w, floor(n / 2))",
+            "w + min(0, n - 2, w)",
+            "max(0, n, w)",
+            "min(0, 2, w)",
+            "w * lt(w, n)",
+            "if(n, 0, if(n, 2, w))",
+            "w + 0 * w + n",
+        ] {
+            assert_eq!(eval_with_units_given(e, &look), None, "{e}");
+        }
+        for e in [
+            "w * (n - 1)",
+            "w + (n - 1) * 1 in",
+            "max(w, 0)",
+            "max(0, w)",
+            "min(0, w, 0 * n)",
+            "hypot(w, 0)",
+            "0 - w",
+            "if(n, w, 0)",
+            "w + 0 * n",
+            "w * atan2(w, 0) / 1 rad",
+            "w * n ^ n",
+            "5' 3\" + w",
+        ] {
+            assert!(eval_with_units_given(e, &look).is_some(), "{e}");
+        }
+        let members = |_: &str, _: &str| Ok(Value::length(1.0));
+        let unit = |e: &str, len: f64| unit_for_any(e, &look, Some(&members), Defaults { len, ..Defaults::default() });
+        for (e, given) in [
+            ("sqrt((w - 1 in) * (3 in - w)) + 1", false),
+            ("sqrt((w - 1 in) * (3 in - w)) + 1 in", true),
+            ("acosh(w / 1 m) * 1 mm", true),
+            ("w / (n - 1)", true),
+            ("w * atanh(n)", true),
+            ("p1.x + 1", false),
+            ("p1.x + w", true),
+        ] {
+            assert_eq!(unit(e, 1.0).ok(), Some(Value::length(1.0)), "{e}");
+            assert_eq!(unit(e, f64::NAN).is_ok(), given, "{e}");
+        }
+        assert_eq!(unit("w / 2 in", f64::NAN).ok(), Some(Value::num(1.0)));
+        assert_eq!(unit("2 * 0", f64::NAN).ok(), Some(Value::num(0.0)));
+        assert!(unit("w ^ n", 1.0).is_err() && unit("w + 1 kg", 1.0).is_err() && unit("w + v", 1.0).is_err());
+    }
+
+    /// An expression is one whether or not it comes to anything, and a text with names in it is not.
+    #[test]
+    fn an_expression_is_told_from_a_text() {
+        let known = |name: &str| ["w", "n"].contains(&name);
+        for e in ["w + 1", "sqrt(w ^ n - 3 in * 1 in) + 1", "w / 0", "w + 1 kg", "p1.x * 2", "1/4", "min()", "x = w"] {
+            assert!(is_expression(e, &known), "{e}");
+        }
+        for e in ["", "w, n", "Box (2)", "plate w", "w + v", "M8 x 1.25", "w +", "(w"] {
+            assert!(!is_expression(e, &known), "{e}");
         }
     }
 
