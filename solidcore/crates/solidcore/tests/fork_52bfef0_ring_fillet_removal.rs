@@ -22,19 +22,21 @@ use offset_fixture::volume;
 use solidcore::blend::fillet_executive::api::fillet_edges;
 use solidcore::blend::fillet_removal::delete_fillet_face;
 use solidcore::blend::fillet_removal::ring::RingFilletRemoval;
-use solidcore::boolean::api_brep::{boolean_intersection, boolean_union};
+use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::geom::attribute::ObjectKey;
 use solidcore::geom::object::ObjectRef;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_primitives::{
-    create_box, create_cylinder, create_sphere, create_torus,
+    create_box, create_cone, create_cylinder, create_sphere, create_torus,
 };
 use solidcore::query::api_queries::brep_is_manifold_solid;
 use solidcore::surface::plane::Plane;
 use solidcore::topology::brep::is_outward_solid;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3;
+use solidcore::topology::brep::p4::shrink_geometry;
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use solidcore::topology::face::p2 as face2;
 use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme};
 use solidcore::Kernel;
@@ -242,4 +244,102 @@ fn ring_fillet_is_removed_beside_a_toroidal_seam() {
     // The upper half takes half the tube's area around a circle of radius 6.
     let expected = 24.0 * det::powi(std::f64::consts::PI, 2);
     round_and_restore_rim(&mut k, &mut half, 8.0, 0.0, 0.5, expected);
+}
+
+/// Rounds the rim `(radius, z)`, cuts every surface back to its face, as a STEP import's end
+/// there, and takes the round off again.
+fn round_and_restore_imported_rim(
+    k: &mut Kernel,
+    b: &mut Brep,
+    (radius, z): (f64, f64),
+    fillet_radius: f64,
+    expected_volume: f64,
+) {
+    let faces = b.face_list().len();
+    let sharp = rim(b, radius, z);
+    fillet_edges(k, b, &[sharp], fillet_radius, 1, 1, 1.0).unwrap();
+    shrink_geometry(k, b).unwrap();
+    for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+        get_or_create_uv_trim_curve(k, b, eu, false, false, true)
+            .unwrap()
+            .status
+            .unwrap();
+    }
+    let round = b
+        .face_list()
+        .to_vec()
+        .into_iter()
+        .find(|&f| RingFilletRemoval::is_ring(k, b, Some(f), 2.0).unwrap())
+        .unwrap();
+    b.set_editing_enabled(true);
+    delete_fillet_face(k, b, round, None).unwrap();
+
+    assert_eq!(b.face_list().len(), faces);
+    assert!(brep_is_manifold_solid(b).unwrap());
+    let lines = check_brep(k, b, CheckLevel::Level2).unwrap().lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    let measured = volume(k, b).unwrap();
+    assert!(
+        (measured - expected_volume).abs() <= 1e-6 * expected_volume,
+        "volume {measured}, expected {expected_volume}"
+    );
+}
+
+/// A plate 60 x 40 x 10 about the axis, its top at z 0.
+fn plate(k: &mut Kernel) -> Brep {
+    create_box(k, Point3::new(-30.0, -20.0, -10.0), 60.0, 40.0, 10.0).unwrap()
+}
+
+/// The wall ends at the round, above the plate it is to meet.
+#[test]
+fn an_imported_boss_loses_its_foot_round() {
+    let mut k = Kernel::default();
+    let plate = plate(&mut k);
+    let boss = create_cylinder(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
+    let mut b = boolean_union(&mut k, plate, boss).unwrap();
+    round_and_restore_imported_rim(&mut k, &mut b, (10.0, 0.0), 2.0, PLATE_AND_BOSS);
+}
+
+/// The boss's flat top ends inside the rim it is to have.
+#[test]
+fn an_imported_boss_loses_its_rim_round() {
+    let mut k = Kernel::default();
+    let plate = plate(&mut k);
+    let boss = create_cylinder(&mut k, Point3::ZERO, 10.0, 10.0).unwrap();
+    let mut b = boolean_union(&mut k, plate, boss).unwrap();
+    round_and_restore_imported_rim(&mut k, &mut b, (10.0, 10.0), 2.0, PLATE_AND_BOSS);
+}
+
+/// A hole's wall ends below the plate's top.
+#[test]
+fn an_imported_hole_loses_the_round_at_its_mouth() {
+    let mut k = Kernel::default();
+    let plate = plate(&mut k);
+    let pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, -11.0), 5.0, 12.0).unwrap();
+    let mut b = boolean_difference(&mut k, plate, pin).unwrap();
+    let expected = 24000.0 - 250.0 * std::f64::consts::PI;
+    round_and_restore_imported_rim(&mut k, &mut b, (5.0, 0.0), 2.0, expected);
+}
+
+/// A drafted boss: a cone's wall ends at the round.
+#[test]
+fn an_imported_drafted_boss_loses_its_foot_round() {
+    let mut k = Kernel::default();
+    let plate = plate(&mut k);
+    let boss = create_cone(&mut k, Point3::ZERO, 10.0, 9.0, 10.0).unwrap();
+    let mut b = boolean_union(&mut k, plate, boss).unwrap();
+    let expected = 24000.0 + 2710.0 * std::f64::consts::PI / 3.0;
+    round_and_restore_imported_rim(&mut k, &mut b, (10.0, 0.0), 2.0, expected);
+}
+
+/// A stepped shaft: two cylinders beside a flat, the round between the step's flat and the
+/// thinner one.
+#[test]
+fn an_imported_shaft_loses_the_round_at_its_step() {
+    let mut k = Kernel::default();
+    let wide = create_cylinder(&mut k, Point3::new(0.0, 0.0, -10.0), 12.0, 10.0).unwrap();
+    let thin = create_cylinder(&mut k, Point3::ZERO, 8.0, 20.0).unwrap();
+    let mut b = boolean_union(&mut k, wide, thin).unwrap();
+    let expected = (1440.0 + 1280.0) * std::f64::consts::PI;
+    round_and_restore_imported_rim(&mut k, &mut b, (8.0, 0.0), 2.0, expected);
 }
