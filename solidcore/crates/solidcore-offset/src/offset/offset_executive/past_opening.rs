@@ -570,7 +570,8 @@ fn separated(
     if bp1::num_faces(&check.result) != 0 {
         return Ok(None);
     }
-    let mut cavity = isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())?;
+    let mut cavity =
+        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())?;
     for c in bosses {
         k.check_cancelled(OP)?;
         let inset = c.solid(k, wall)?;
