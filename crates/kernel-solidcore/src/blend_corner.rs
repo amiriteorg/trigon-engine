@@ -393,6 +393,79 @@ fn borders_round(h: &History, rounds: &[bool], edge: usize) -> bool {
     h.edges.get(edge).is_some_and(|e| e.faces.iter().any(|f| rounds.get(*f).copied().unwrap_or(false)))
 }
 
+/// The rounds of `edges` at `sizes` one after the other, each by its place in `edges`, where one
+/// blend of them was refused and they meet at the tip of a knife edge: the two edges leave the
+/// tip in one direction, so there is no wedge between them for a corner, and the second round
+/// takes up the first one's end. Where the first round is made already, its end curve picked with
+/// the second edge is left out. `None` for any other picks, and for rounds of different radii.
+pub(crate) fn cusp_groups(body: &Body, edges: &[usize], sizes: &[f64]) -> Option<Vec<Vec<usize>>> {
+    // Several picks can name one edge, as a point on an earlier round's end curve does on the
+    // body before that round.
+    let (&a, &r) = (edges.first()?, sizes.first()?);
+    let (other, &b) = edges.iter().enumerate().find(|&(_, &e)| e != a)?;
+    if sizes.iter().any(|&s| s != r) || edges.iter().any(|&e| e != a && e != b) {
+        return None;
+    }
+    let rec = body.record();
+    let ends = rec.edges.get(a)?.vertices;
+    if !rec.edges.get(b)?.vertices.iter().any(|v| ends.contains(v)) {
+        return None;
+    }
+    if cusp(body, a, b)? {
+        return Some(vec![vec![0], vec![other]]);
+    }
+    let rounds = body.rounds.as_deref()?.get()?;
+    let step = rounds.step.as_deref().or(body.history()).filter(|h| h.operands == 1)?;
+    if cusp_end(rounds, step, a, r, b) == Some(true) {
+        Some(vec![vec![other]])
+    } else if cusp_end(rounds, step, b, r, a) == Some(true) {
+        Some(vec![vec![0]])
+    } else {
+        None
+    }
+}
+
+/// Do edges `a` and `b` of one face leave a vertex they share in the same direction, both convex?
+/// A convex edge beside a concave one is a blend of its own, where the ball rolls over.
+fn cusp(body: &Body, a: usize, b: usize) -> Option<bool> {
+    let base = body.record();
+    let (first, second) = (base.edges.get(a)?, base.edges.get(b)?);
+    if a == b || !first.uses.iter().any(|u| second.uses.iter().any(|v| u.face == v.face)) {
+        return Some(false);
+    }
+    let Some(v) = first.vertices.into_iter().find(|&v| {
+        let directions = crate::blend::leaving(base, a, v).zip(crate::blend::leaving(base, b, v));
+        directions.is_some_and(|(a, b)| cad_geom::vector::dot(a.into(), b.into()) >= 1.0 - f64::EPSILON)
+    }) else {
+        return Some(false);
+    };
+    let faces = crate::blend::Faces::of(body).ok()?;
+    Some(crate::blend::convex_at(&faces, a, v)? && crate::blend::convex_at(&faces, b, v)?)
+}
+
+/// Is `end` the curve in which the round `r` made of an edge at `radius` ends in the side face
+/// of the edge `next`, the two edges a [`cusp`] of the body before it (`step` the history over
+/// that body)? The round of `next` takes that curve up; it is no edge for a ball to roll along.
+fn cusp_end(r: &Rounds, step: &History, end: usize, radius: f64, next: usize) -> Option<bool> {
+    let edge = edge_origin(step, next)?;
+    let [a, b] = step.edges.get(end)?.faces.as_slice() else { return None };
+    let origins = |f: &usize| step.faces.get(*f).map(|p: &FaceProv| p.origins.as_slice());
+    let (old, side) = match (origins(a)?, origins(b)?) {
+        ([FaceOrigin::Edge { operand: 0, edge }], [FaceOrigin::Face { operand: 0, face }])
+        | ([FaceOrigin::Face { operand: 0, face }], [FaceOrigin::Edge { operand: 0, edge }]) => (*edge, *face),
+        _ => return None,
+    };
+    if !r.edges.contains(&(old, radius)) {
+        return None;
+    }
+    let base = r.before.record();
+    let on_side = |e: usize| base.edges.get(e).is_some_and(|e| e.uses.iter().any(|u| u.face as usize == side));
+    if on_side(old) || !on_side(edge) {
+        return None;
+    }
+    cusp(&r.before, old, edge)
+}
+
 /// The later rounds of `picked` (the body's edges, `sizes` their radii, as the blend resolved
 /// them) when one of them reaches a corner where rounds that made the body meet: the blend to
 /// make in their place, and the new edges (in the body's edge order, with their radii) the

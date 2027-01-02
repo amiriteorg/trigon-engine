@@ -510,6 +510,12 @@ mod imp {
             }
             (_, out) => out,
         };
+        let out = match (kind, out) {
+            (Kind::Round(_), Err(e)) if edges.len() > 1 && !crate::blend::cancelled() => {
+                crate::blend::or_refused(e, || cusp_in_turns(body, what, kind, &picked, sizes, square_walls))
+            }
+            (_, out) => out,
+        };
         out.map_err(|e| crate::blend::noting_causes(e, body, &picked.edges, &picked.hidden, sizes))
     }
 
@@ -574,6 +580,32 @@ mod imp {
         });
         match built {
             Err(e) if crate::blend::cancelled() || matches!(e, KernelError::TooLarge(_)) => Err(e),
+            Err(_) => Ok(None),
+            built => built,
+        }
+    }
+
+    /// Equal rounds that meet at the tip of a knife edge, which no one blend builds
+    /// ([`crate::blend_corner::cusp_groups`]), one after the other. The first can take the middle
+    /// of the second's edge away, so what it left of that edge is picked by its own middle.
+    /// `None` for any other picks, and where a turn does not build: the caller keeps its refusal.
+    fn cusp_in_turns(body: &Body, what: &str, kind: Kind, picked: &Picked, sizes: &[f64], square_walls: bool) -> Result<Option<(Body, Vec<bool>)>> {
+        let groups = crate::blend_corner::cusp_groups(body, &picked.edges, sizes);
+        let mut first = true;
+        let built = in_turns(body, picked, groups, |b, group, at| {
+            let sizes: Vec<f64> = group.iter().filter_map(|&i| sizes.get(i).copied()).collect();
+            if std::mem::take(&mut first) {
+                return blend_dropping(b, what, kind, at, &sizes, square_walls);
+            }
+            let left = group.first().and_then(|&i| picked.edges.get(i)).and_then(|&edge| {
+                let now = b.history()?.edges.iter().position(|p| p.origins == [EdgeOrigin::Edge { operand: 0, edge }])?;
+                exact_middle(b, now)
+            });
+            let at = left.ok_or_else(|| KernelError::Invalid(format!("an earlier turn of the {what} took an edge picked for a later one")))?;
+            blend_dropping(b, what, kind, &[at], &sizes, square_walls)
+        });
+        match built {
+            Err(e) if crate::blend::cancelled() => Err(e),
             Err(_) => Ok(None),
             built => built,
         }
