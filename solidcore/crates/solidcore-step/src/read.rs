@@ -56,6 +56,14 @@ pub struct Reader<'a> {
     curves: HashMap<u64, Arc<Curve>>,
     curves_2d: HashMap<(u64, [u64; 2]), Arc<Curve>>,
     surfaces: HashMap<u64, Arc<Surface>>,
+    /// Why each curve and each surface that was asked for did not read, so that it is not gone
+    /// through again for every use of it. Not one read as a part of another: that one may only
+    /// have been nested too deep there.
+    failed_curves: HashMap<u64, String>,
+    failed_surfaces: HashMap<u64, String>,
+    /// How many control points of splines it has gone through.
+    #[cfg(test)]
+    pub(crate) controls: usize,
 }
 
 fn entity(ex: &Exchange, id: u64) -> R<&Entity> {
@@ -149,18 +157,22 @@ fn knot_spec(p: Option<&Param>) -> KnotSpec {
 /// Distinct knots and multiplicities, checked against `n_ctrl` points of `degree` before
 /// anything is expanded (a file can claim multiplicities that would need gigabytes).
 fn knots(mults: Option<&Param>, values: Option<&Param>, n_ctrl: usize, degree: usize) -> R<(Vec<f64>, Vec<usize>, std::ops::Range<usize>)> {
-    let m: Vec<usize> = mults
-        .and_then(Param::as_list)
-        .ok_or("B-spline without knot multiplicities")?
+    let listed = mults.and_then(Param::as_list).ok_or("B-spline without knot multiplicities")?;
+    let values = values.and_then(Param::as_list).ok_or("B-spline without knots")?;
+    // Each multiplicity is at least one, so no valid list is longer than this: refused before
+    // either list is converted (#32001).
+    let most = n_ctrl + degree + 1;
+    if listed.len() > most || values.len() > most {
+        return Err("too many knots for the control points".into());
+    }
+    let m: Vec<usize> = listed
         .iter()
         .map(|x| {
-            x.as_i64()
-                .filter(|v| *v >= 1 && *v as usize <= n_ctrl + degree + 1)
-                .map(|v| v as usize)
-                .ok_or_else(|| "bad knot multiplicity".to_string())
+            // Checked before narrowing: on wasm32 `as usize` would wrap a huge count to a small one.
+            x.as_i64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1 && *v <= most).ok_or_else(|| "bad knot multiplicity".to_string())
         })
         .collect::<R<_>>()?;
-    let raw: Vec<f64> = values.and_then(Param::as_list).ok_or("B-spline without knots")?.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
+    let raw: Vec<f64> = values.iter().map(|x| num(Some(x), "knot")).collect::<R<_>>()?;
     if m.len() != raw.len() || raw.windows(2).any(|w| w.first() > w.get(1)) {
         return Err("knots must not decrease, one multiplicity each".into());
     }
@@ -294,7 +306,17 @@ fn bspline_params(e: &Entity, base: &str, with_knots: &str) -> R<(Vec<Param>, Op
 
 impl<'a> Reader<'a> {
     pub fn new(ex: &'a Exchange, units: Units) -> Self {
-        Reader { ex, units, curves: HashMap::new(), curves_2d: HashMap::new(), surfaces: HashMap::new() }
+        Reader {
+            ex,
+            units,
+            curves: HashMap::new(),
+            curves_2d: HashMap::new(),
+            surfaces: HashMap::new(),
+            failed_curves: HashMap::new(),
+            failed_surfaces: HashMap::new(),
+            #[cfg(test)]
+            controls: 0,
+        }
     }
 
     pub fn units(&self) -> Units {
@@ -447,7 +469,19 @@ impl<'a> Reader<'a> {
 
     /// A 3D curve entity.
     pub fn curve(&mut self, id: u64) -> R<Arc<Curve>> {
-        self.curve_in(id, 0)
+        if let Some(why) = self.failed_curves.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.curve_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_curves.insert(id, why.clone());
+        }
+        read
+    }
+
+    /// Whether [`Reader::curve`] was asked for `id` and could not read it.
+    pub(crate) fn curve_failed(&self, id: u64) -> bool {
+        self.failed_curves.contains_key(&id)
     }
 
     fn curve_in(&mut self, id: u64, depth: usize) -> R<Arc<Curve>> {
@@ -673,6 +707,10 @@ impl<'a> Reader<'a> {
         if ids.len() > MAX_CTRL {
             return Err("B-spline with too many control points".into());
         }
+        #[cfg(test)]
+        {
+            self.controls += ids.len();
+        }
         let mut points: Vec<P3> = ids.iter().map(|c| self.point_scaled(reference(Some(c), "control point")?, s, dim)).collect::<R<_>>()?;
         let (knots, multiplicities, knot_spec, active) = match &with_knots {
             Some(k) => {
@@ -705,7 +743,14 @@ impl<'a> Reader<'a> {
 
     /// A surface entity.
     pub fn surface(&mut self, id: u64) -> R<Arc<Surface>> {
-        self.surface_in(id, 0)
+        if let Some(why) = self.failed_surfaces.get(&id) {
+            return Err(why.clone());
+        }
+        let read = self.surface_in(id, 0);
+        if let Err(why) = &read {
+            self.failed_surfaces.insert(id, why.clone());
+        }
+        read
     }
 
     fn surface_in(&mut self, id: u64, depth: usize) -> R<Arc<Surface>> {
@@ -738,8 +783,12 @@ impl<'a> Reader<'a> {
             "CONICAL_SURFACE" => {
                 let radius = self.length(p.get(2), "radius")?;
                 let semi_angle = self.angle(p.get(3), "semi angle")?;
-                if radius < 0.0 || !(semi_angle.abs() > 1e-12 && semi_angle.abs() < std::f64::consts::FRAC_PI_2 - 1e-12) {
-                    return Err("cone with a negative radius or a semi angle outside (0, 90°)".into());
+                // ISO 10303-42 rules only the cone's radius (>= 0), not its semi-angle: at a
+                // zero semi-angle the cone formula is the cylinder formula's, so the cone is
+                // read as written and the topology layer reads one within a rounding
+                // of a cylinder as that cylinder (#33823).
+                if radius < 0.0 || semi_angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-12 {
+                    return Err("cone with a negative radius or a semi angle outside (-90°, 90°)".into());
                 }
                 Ok(Surface::Cone { position: position(self)?, radius, semi_angle })
             }
@@ -816,6 +865,10 @@ impl<'a> Reader<'a> {
                 return Err("B-spline surface with too many control points".into());
             }
             points.push(r.iter().map(|c| self.point(reference(Some(c), "control point")?)).collect::<R<_>>()?);
+        }
+        #[cfg(test)]
+        {
+            self.controls += total;
         }
         let nu = points.len();
         let nv = points.first().map(Vec::len).unwrap_or(0);

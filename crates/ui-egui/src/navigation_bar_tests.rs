@@ -72,6 +72,51 @@ fn control_view_navigation_runs_a_slot_and_a_menu_choice() {
             }
         })
     );
+    // The row that opens the tangent options shows the chosen one's icon; hidden edges come with
+    // visible tangents.
+    for (style, icon) in [
+        ("shaded_with_edges", "style_visible_tangents"),
+        ("shaded_with_faint_tangents", "style_faint_tangents"),
+        ("shaded_with_sharp_edges", "style_sharp_edges"),
+        ("shaded_with_hidden_edges", "style_visible_tangents"),
+    ] {
+        h.app.run("view.visual_style", json!({"style":style})).unwrap();
+        let module = describe(&mut h);
+        let rows = module["root"]["kind"]["group"]["children"][0]["kind"]["menu"]["children"].as_array().unwrap();
+        let tangents = &rows.iter().find(|row| row["id"] == "navigation/visual_style/tangent_edges").unwrap()["kind"]["menu"];
+        assert_eq!(tangents["icon"], icon, "{style}");
+        let options = tangents["children"].as_array().unwrap();
+        assert_eq!(
+            options.iter().map(|row| row["kind"]["action"]["icon"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["style_visible_tangents", "style_faint_tangents", "style_sharp_edges"]
+        );
+    }
+}
+
+#[test]
+fn navigation_and_view_menus_toggle_body_styles_without_editing_the_design() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation_bar.slots = vec!["visual_style".into()];
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Box"})).unwrap();
+    h.app.run("body.visual_style", json!({"body":"Box","style":"wireframe"})).unwrap();
+    h.app.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+    h.settle();
+    let undo = h.app.session.undo.len();
+    assert!(h.app.ui.use_body_styles);
+    crate::test_support::click(&mut h, "nav:slot:visual_style");
+    h.frames(2);
+    crate::test_support::click(&mut h, "nav:style:body_styles");
+    assert!(!h.app.ui.use_body_styles);
+    assert!(!h.app.prefs().contains("use_body_styles"));
+    h.call("ui.start", json!({"command":"view.visual_style"}));
+    let rows = crate::context_menu::items(&h.app, &crate::context_menu::Target::VisualStyle);
+    assert_eq!(rows.iter().find(|row| row.id == "view.body_styles").unwrap().checked, Some(false));
+    h.call("ui.menuPick", json!({"item":"view.body_styles"}));
+    assert!(h.app.ui.use_body_styles);
+    assert_eq!(h.app.ui.visual_style, 1);
+    assert_eq!(h.app.session.doc.body_visual_styles["Box"].name(), "wireframe");
+    assert_eq!(h.app.session.undo.len(), undo);
 }
 
 #[test]
@@ -152,6 +197,27 @@ fn loading_the_old_stock_bar_adds_selection_once_and_preserves_custom_bars() {
     assert_eq!(h.app.preferences.navigation_bar.slots, ["home", "fit"]);
 }
 
+/// The Drag slot shows the robot arm of the choice it holds, and its icons are real masters.
+#[test]
+fn the_drag_scope_slot_shows_each_choices_icon() {
+    use solidcraft_engine::schema::drag_scope::DragScope;
+    crate::navigation_slots::install();
+    let slot = find(crate::navigation_slots::DRAG_SCOPE).unwrap();
+    for scope in DragScope::ALL {
+        let icon = crate::drag_scope::bar_icon(scope);
+        let resolved = crate::icon_svg::resolve(icon);
+        assert!(!resolved.placeholder, "{scope:?}: {icon}");
+        let ui = crate::UiState { drag_scope: scope, ..Default::default() };
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&ui, slot)), icon);
+    }
+    assert!(slot.available(false, true) && !slot.available(true, false), "where a click picks from the model, flat canvases too");
+    let caps = crate::navigation::NavCaps::MODEL;
+    assert!(
+        crate::modules::view_navigation::shows(slot, caps, false) && !crate::modules::view_navigation::shows(slot, caps, true),
+        "not in a sketch or Render"
+    );
+}
+
 #[test]
 fn selection_mode_icons_resolve_to_real_masters() {
     crate::navigation_slots::install();
@@ -183,14 +249,23 @@ fn the_selection_mode_slot_shows_each_modes_icon_and_name() {
 fn slot_icons_follow_current_style_and_display_toggle_meanings() {
     crate::navigation_slots::install();
     let slot = find("visual_style").unwrap();
-    for (style, icon) in [(0, "style_shaded_edges"), (1, "style_shaded"), (2, "style_wireframe"), (3, "style_hidden_edges")] {
+    for (style, icon) in [
+        (0, "style_shaded_edges"),
+        (1, "style_shaded"),
+        (2, "style_wireframe"),
+        (3, "style_hidden_edges"),
+        (4, "style_sharp_edges"),
+        (5, "style_faint_tangents"),
+    ] {
         assert_eq!(slot.current_icon(style), icon);
         let resolved = crate::icon_svg::resolve(icon);
         assert!(!resolved.placeholder, "{style}: {icon}");
         assert_eq!(resolved.master, if style == 0 { "style" } else { icon });
     }
     assert_eq!(slot.current_icon(u8::MAX), "style_shaded_edges");
-    assert!(!crate::icon_svg::resolve("style_translucent").placeholder);
+    for icon in ["style_translucent", "style_visible_tangents"] {
+        assert!(!crate::icon_svg::resolve(icon).placeholder, "{icon}");
+    }
     for id in ["display", "grid", "ground_shadow", "ambient_occlusion"] {
         assert_eq!(find(id).unwrap().current_icon(2), id);
     }
@@ -204,7 +279,7 @@ fn slot_catalogue_uses_registered_commands_and_existing_icons() {
         assert!(ids.insert(slot.id), "duplicate catalogue id {}", slot.id);
         match slot.command {
             Some(command) => assert!(solidcraft_engine_app::find_command(command).is_some(), "{}", slot.id),
-            None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate"].contains(&slot.id)),
+            None => assert!(["projection", "display", "sheet_zoom", "separator", "isolate", "line_width"].contains(&slot.id)),
         }
         if slot.kind != NavigationKind::Separator {
             assert!(!crate::icon_svg::resolve(slot.icon).placeholder, "{}: {}", slot.id, slot.icon);

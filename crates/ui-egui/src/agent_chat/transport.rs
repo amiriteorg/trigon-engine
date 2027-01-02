@@ -33,6 +33,11 @@ pub trait Transport {
     fn pid(&self) -> Option<u32> {
         None
     }
+    /// What ends that process, for a test to hold on to.
+    #[cfg(all(test, unix))]
+    fn handle(&self) -> Option<super::process::ProcessHandle> {
+        None
+    }
     /// Stop sending, so the agent can begin to end by itself (a process's stdin is closed).
     fn close_input(&mut self) {}
     /// End it (and, for a process, everything it started). `wait`: block until done (quitting).

@@ -5,7 +5,10 @@
 //! fields through one `document.metadata.set` (one undo step);
 //! Cancel and the close button change nothing. File → Design Properties…, the Browser's
 //! Document Settings, the root component's menu and `ui.start` of `document.metadata` or
-//! `document.metadata.set` open it. [`show_object`] draws the Properties card (mass, volume, area,
+//! `document.metadata.set` open it. The same window edits a component's part properties
+//! (#39114), with the fields its Bill of Materials row edits, through one
+//! `component.metadata.set`: the component's Browser menu opens it. [`show_object`] draws the
+//! Properties card (mass, volume, area,
 //! centre of mass, bounding box, counts, and for a component its first moments and moment of
 //! inertia: #8095) of the body or component a menu or Inspect → Measure → Properties asked
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
@@ -33,8 +36,11 @@ const OTHERS_ROWS: f32 = 6.0;
 
 /// What is being typed; the properties themselves live in the document.
 pub struct DesignProperties {
-    /// Each of SolidCraft's design properties' text when the window opened, in
-    /// `keys(Owner::Design)` order.
+    /// Whose properties the window edits.
+    pub target: Target,
+    /// Each edited field's text when the window opened: the design properties in
+    /// `keys(Owner::Design)` order, or a component's part properties in
+    /// [`crate::bom_panel::edit_keys`] order.
     pub opened: Vec<String>,
     /// The fields as edited.
     pub fields: Vec<String>,
@@ -48,11 +54,18 @@ pub struct DesignProperties {
     pub opened_also: [bool; 3],
     /// Those as ticked.
     pub also: [bool; 3],
-    /// The last refusal from `document.metadata.set`.
+    /// The last refusal from `document.metadata.set` or `component.metadata.set`.
     pub error: Option<String>,
     /// What the fields, the level and the formats were when OK was refused: `error` stays only
     /// while they still are.
     refused: Option<(Vec<String>, Option<u8>, [bool; 3])>,
+}
+
+/// Whose properties the window edits: the design's, or one component's part properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Design,
+    Component { id: u64, name: String },
 }
 
 impl DesignProperties {
@@ -63,6 +76,7 @@ impl DesignProperties {
         let saved = m.also_export();
         let opened_also = ALSO_EXPORT_FORMATS.map(|f| saved.contains(&f));
         DesignProperties {
+            target: Target::Design,
             fields: opened.clone(),
             opened,
             opened_level,
@@ -74,15 +88,27 @@ impl DesignProperties {
         }
     }
 
+    /// Whether the window edits a component's part properties instead of the design's.
+    pub fn edits_component(&self) -> bool {
+        matches!(&self.target, Target::Component { .. })
+    }
+
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
         self.refused = Some((self.fields.clone(), self.level, self.also));
         self.error = Some(error);
     }
 
-    /// The fields that differ from what the window opened with, as `document.metadata.set`
-    /// takes them (empty text removes the key, and so does no level).
+    /// The fields that differ from what the window opened with, as `document.metadata.set` or
+    /// `component.metadata.set` takes them (empty text removes the key, and so does no level).
     pub fn changes(&self) -> Map<String, Value> {
+        if self.edits_component() {
+            return crate::bom_panel::edit_keys()
+                .zip(self.opened.iter().zip(&self.fields))
+                .filter(|(_, (was, now))| was != now)
+                .map(|(key, (_, now))| (key.to_string(), Value::String(now.clone())))
+                .collect();
+        }
         let mut values: Map<String, Value> = keys(Owner::Design)
             .zip(self.opened.iter().zip(&self.fields))
             .filter(|(_, (was, now))| was != now)
@@ -105,13 +131,39 @@ pub fn open(app: &mut SolveApp) {
     app.design_properties = Some(DesignProperties::new(app));
 }
 
+/// Open a component's own part properties: its part number, description, revision, material and
+/// finish, the fields its Bill of Materials row edits (#39114).
+pub fn open_component(app: &mut SolveApp, id: u64) {
+    let Some(component) = app.session.doc.components.iter().find(|c| c.id == id) else { return };
+    let name = component.name.clone();
+    let opened: Vec<String> = crate::bom_panel::edit_keys().map(|key| component.metadata.text(key).unwrap_or_default().to_string()).collect();
+    app.design_properties = Some(DesignProperties {
+        target: Target::Component { id, name },
+        fields: opened.clone(),
+        opened,
+        opened_level: None,
+        level: None,
+        opened_also: [false; 3],
+        also: [false; 3],
+        error: None,
+        refused: None,
+    });
+}
+
 /// Apply the edits; the window stays open with the reason when they are refused.
 fn apply(app: &mut SolveApp, d: &mut DesignProperties) -> bool {
     let values = d.changes();
     if values.is_empty() {
         return true;
     }
-    match app.run("document.metadata.set", serde_json::json!({ "values": values })) {
+    let result = if let Target::Component { id, .. } = &d.target {
+        let mut params = values;
+        params.insert("component".into(), Value::from(*id));
+        app.run("component.metadata.set", Value::Object(params))
+    } else {
+        app.run("document.metadata.set", serde_json::json!({ "values": values }))
+    };
+    match result {
         Ok(_) => true,
         Err(e) => {
             d.refuse(e);
@@ -184,41 +236,78 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         d.error = None;
         d.refused = None;
     }
+    // A component deleted while its window is open closes it.
+    if let Target::Component { id, .. } = &d.target
+        && !app.session.doc.components.iter().any(|c| c.id == *id)
+    {
+        return;
+    }
     let metadata = app.session.doc.metadata.clone();
-    let title = solidcraft_ui_text::tr_label("Design Properties");
-    let window = ui_kit::Window::new(egui::Id::unique("sc_design_properties"), "settings", title).fields();
+    let component = d.edits_component();
+    let title = match &d.target {
+        Target::Design => solidcraft_ui_text::tr_label("Design Properties").to_string(),
+        Target::Component { name, .. } => tr!(app, "ui.part_properties.title", name = name).to_string(),
+    };
+    let window_id = match &d.target {
+        Target::Design => egui::Id::unique("sc_design_properties"),
+        Target::Component { id, .. } => egui::Id::unique(("sc_part_properties", *id)),
+    };
+    let window = ui_kit::Window::new(window_id, "settings", &title).fields();
     let (pivot, at) = crate::shell::floating_editor_anchor(app, ctx);
     let window = window.placed(pivot, at);
     let (closed, action) = window.show(ctx, true, |ui| {
-        for (i, k) in keys(Owner::Design).enumerate() {
-            let (key, label) = (k.name, solidcraft_ui_text::tr_by_id(k.label));
-            let Some(field) = d.fields.get_mut(i) else { continue };
-            if key == DESCRIPTION {
-                ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
-            } else if key == FINISH {
-                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
-            } else {
-                ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
+        if component {
+            for (i, key) in crate::bom_panel::edit_keys().enumerate() {
+                let label = crate::bom_panel::field_label(key);
+                let Some(field) = d.fields.get_mut(i) else { continue };
+                if key == FINISH {
+                    ui_kit::row(ui, label, |ui| {
+                        crate::finish_field::editor(ui, "part_properties", field, &mut app.preferences.own_finishes, ui_kit::scrollable_text_field)
+                    });
+                } else {
+                    ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
+                }
             }
-            // Saved by another tool as something other than text: kept unless typed over.
-            if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
-                ui_kit::caption(ui, label, tr!("ui.design_properties.not_text"));
+        } else {
+            ui_kit::text(ui, tr!(app, "ui.design_properties.whole_design"), ui_kit::Text::Note("design-properties-whole-design"));
+            if app.session.active_component != 0
+                && let Some(active) = app.session.doc.components.iter().find(|c| c.id == app.session.active_component)
+            {
+                let hint = tr!(app, "ui.design_properties.active_component", name = &active.name);
+                ui_kit::text(ui, &hint, ui_kit::Text::Note("design-properties-active-component"));
             }
-        }
-        ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
-        compression_row(app, ui, &mut d);
-        also_save_rows(app, ui, &mut d);
-        let others: Vec<(&String, &Value)> = metadata.others().collect();
-        if !others.is_empty() {
-            let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
-            ui_kit::section(ui, "sc_design_properties_others", &heading, false, |ui| {
-                ui_kit::text(ui, tr!("ui.design_properties.others_note"), ui_kit::Text::Note("others"));
-                egui::ScrollArea::vertical().max_height(ui_kit::row_height() * OTHERS_ROWS).show(ui, |ui| {
-                    for (key, value) in others {
-                        ui_kit::row(ui, key, |ui| ui_kit::text(ui, &preview(value), ui_kit::Text::Cell));
-                    }
+            for (i, k) in keys(Owner::Design).enumerate() {
+                let (key, label) = (k.name, solidcraft_ui_text::tr_by_id(k.label));
+                let Some(field) = d.fields.get_mut(i) else { continue };
+                if key == DESCRIPTION {
+                    ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
+                } else if key == FINISH {
+                    ui_kit::row(ui, label, |ui| {
+                        crate::finish_field::editor(ui, "design_properties", field, &mut app.preferences.own_finishes, ui_kit::scrollable_text_field)
+                    });
+                } else {
+                    ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
+                }
+                // Saved by another tool as something other than text: kept unless typed over.
+                if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
+                    ui_kit::caption(ui, label, tr!("ui.design_properties.not_text"));
+                }
+            }
+            ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
+            compression_row(app, ui, &mut d);
+            also_save_rows(app, ui, &mut d);
+            let others: Vec<(&String, &Value)> = metadata.others().collect();
+            if !others.is_empty() {
+                let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
+                ui_kit::section(ui, "sc_design_properties_others", &heading, false, |ui| {
+                    ui_kit::text(ui, tr!("ui.design_properties.others_note"), ui_kit::Text::Note("others"));
+                    egui::ScrollArea::vertical().max_height(ui_kit::row_height() * OTHERS_ROWS).show(ui, |ui| {
+                        for (key, value) in others {
+                            ui_kit::row(ui, key, |ui| ui_kit::text(ui, &preview(value), ui_kit::Text::Cell));
+                        }
+                    });
                 });
-            });
+            }
         }
         if let Some(error) = &d.error {
             ui_kit::text(ui, error, ui_kit::Text::Report("error", true));
@@ -308,14 +397,28 @@ fn follow_design(app: &mut SolveApp) {
     open_object(app, &command, &params, fallback);
 }
 
-/// What Properties measures for `selection`: the one placement selected, or the bodies when
-/// only bodies are selected. Nothing for an empty selection or one of faces, edges or sketches.
+/// What Properties measures for `selection`: the one placement selected, several placements
+/// together (each in a row of its own, #32005), or the bodies when only bodies are selected.
+/// Nothing for an empty selection or one of faces, edges or sketches, nor for placements of
+/// which one is inside another (its bodies would count twice).
 fn selected_object(selection: &[solidcraft_engine::Sel]) -> Option<(&'static str, Value, String)> {
     use solidcraft_engine::Sel;
     if let [Sel::Occurrence { path }] = selection
         && !path.is_empty()
     {
         return Some(("occurrence.properties", json!({"occurrence": path.last(), "path": path}), String::new()));
+    }
+    let placements: Option<Vec<&Vec<u64>>> =
+        selection.iter().map(|s| if let Sel::Occurrence { path } = s { Some(path).filter(|p| !p.is_empty()) } else { None }).collect();
+    if let Some([first, rest @ ..]) = placements.as_deref()
+        && !rest.is_empty()
+    {
+        let nested = placements.iter().flatten().any(|a| placements.iter().flatten().any(|b| a.len() > b.len() && a.starts_with(b)));
+        if nested {
+            return None;
+        }
+        let fallback = tr!("properties.placements_count", count = &selection.len().to_string());
+        return Some(("occurrence.properties", json!({"occurrence": first.last(), "path": first, "with": rest}), fallback));
     }
     let bodies: Vec<&str> = selection.iter().map(|s| if let Sel::Body { name } = s { Some(name.as_str()) } else { None }).collect::<Option<_>>()?;
     let fallback = match bodies.as_slice() {
@@ -369,7 +472,9 @@ impl Drop for Measuring {
 fn opened(app: &mut SolveApp, reply: Result<Value, String>, fallback: String) {
     match reply {
         Ok(v) => {
-            let title = v["name"].as_str().map(str::to_string).unwrap_or(fallback);
+            // Several placements measured together are titled by their count, not the first's name.
+            let several = v["placements"].as_array().is_some_and(|rows| rows.len() > 1) && !fallback.is_empty();
+            let title = v["name"].as_str().filter(|_| !several).map(str::to_string).unwrap_or(fallback);
             app.menu.props = Some((title, v));
         }
         Err(e) => {
@@ -453,9 +558,31 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Inspect → Measure → Properties (#8095): the window of the one selected placement, else of the
-/// active component (at the root, the whole design).
+/// The window on the several placements selected, measured together (#32005); `clicked` (a
+/// path of occurrence ids, the Browser row whose menu asked) must be one of them. Whether it
+/// opened: not for one placement, a selection of other things, or one placement inside another.
+pub(crate) fn open_selected_placements(app: &mut SolveApp, clicked: Option<&Value>) -> bool {
+    use solidcraft_engine::Sel;
+    let selection = &app.session.selection;
+    if !matches!(selection.as_slice(), [Sel::Occurrence { .. }, Sel::Occurrence { .. }, ..]) {
+        return false;
+    }
+    let holds = |path: &Value| selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if json!(p) == *path));
+    if clicked.is_some_and(|path| !holds(path)) {
+        return false;
+    }
+    let Some((command, params, fallback)) = selected_object(selection) else { return false };
+    open_object(app, command, &params, fallback);
+    true
+}
+
+/// Inspect → Measure → Properties (#8095): the window of the one selected placement, or of the
+/// several selected together (#32005), else of the active component (at the root, the whole
+/// design).
 pub fn open_selected(app: &mut SolveApp) {
+    if open_selected_placements(app, None) {
+        return;
+    }
     let (command, params) = match app.session.selection.as_slice() {
         [solidcraft_engine::Sel::Occurrence { path }] if !path.is_empty() => {
             ("occurrence.properties", json!({"occurrence": path.last(), "path": path}))
@@ -700,7 +827,19 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     rows.push(("Faces / edges / vertices", format!("{} / {} / {}", total["faces"], total["edges"], total["vertices"])));
-    let placement = v.get("placement").cloned();
+    // Several placements measured together (#32005): a row for each, its mass and volume, and
+    // no Position and Rotation, which are one placement's.
+    let together: Vec<(String, String)> = v["placements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let name = row["name"].as_str().map(str::to_string).unwrap_or_else(|| row["occurrence"].to_string());
+            (name, format!("{} · {}", crate::prefs::show_mass(app, number(row, "mass_g")), crate::prefs::show_mm(app, number(row, "volume_mm3"), 3)))
+        })
+        .collect();
+    let together_title = tr!(app, "properties.placements").to_string();
+    let placement = v.get("placement").filter(|_| together.is_empty()).cloned();
     let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
     let first = point(&total["first_moment_g_mm"]).filter(|_| number(total, "mass_g") > 0.0).map(|m| {
         let m: Vec<String> = [m.x, m.y, m.z].iter().map(|x| number_text(app, x * k)).collect();
@@ -758,6 +897,14 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(first) = &first {
                 let name = format!("{first_label}: {first}");
                 ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
+            }
+            if !together.is_empty() {
+                ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
+                    for (name, value) in &together {
+                        let cell = format!("{name}: {value}");
+                        ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+                    }
+                });
             }
             if !inertia.is_empty() || unavailable {
                 ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
@@ -1301,6 +1448,62 @@ mod tests {
         assert!(h.app.menu.props.is_none());
     }
 
+    /// #32005: several placements selected in the Browser are measured together. The window is
+    /// titled by their count, has a row for each placement with its mass and volume, shows their
+    /// total, and leaves out Position and Rotation, which are one placement's. A placement
+    /// selected with one inside it has nothing to measure: the window stays as it was.
+    #[test]
+    fn several_selected_placements_show_a_row_each_and_their_total() {
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        let mut made = Vec::new();
+        for (name, side, parent) in [("left", 10.0, None), ("right", 20.0, None), ("inner", 5.0, Some("right"))] {
+            let mut p = json!({"name": name, "grounded": false});
+            if let Some(parent) = parent {
+                p["parent"] = json!(parent);
+            }
+            let occurrence = h.app.run("component.create", p).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("solid.box", json!({"length": side, "width": side, "height": side, "body_name": name})).unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+            made.push(occurrence);
+        }
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }, Sel::Occurrence { path: vec![made[1]] }];
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        let (title, v) = h.app.menu.props.clone().expect("the window opens on two placements");
+        assert_eq!(title, "2 placements");
+        // 10³ + 20³ + 5³ (the placement inside `right` counts with it).
+        assert!((v["total"]["volume_mm3"].as_f64().unwrap() - 9125.0).abs() < 1e-6, "{v}");
+        assert!(h.widget("Properties: 2 placements").is_some() && h.widget("Placements").is_some());
+        let row = |volume: f64, mass: &serde_json::Value| {
+            format!("{} · {}", crate::prefs::show_mass(&h.app, mass.as_f64().unwrap()), crate::prefs::show_mm(&h.app, volume, 3))
+        };
+        for (volume, mass) in [(1000.0, &v["placements"][0]["mass_g"]), (8125.0, &v["placements"][1]["mass_g"])] {
+            let text = row(volume, mass);
+            assert!(h.widget(&text).is_some(), "{text}");
+        }
+        for label in ["Position", "Rotation"] {
+            assert!(h.widget(label).is_none(), "{label}");
+        }
+        // The Browser's Properties on a row: all the selected placements when the row is one
+        // of them, else that row alone (not opened here).
+        super::close_object(&mut h.app);
+        assert!(!super::open_selected_placements(&mut h.app, Some(&json!([made[1], made[2]]))));
+        assert!(h.app.menu.props.is_none());
+        assert!(super::open_selected_placements(&mut h.app, Some(&json!([made[1]]))));
+        h.frames(2);
+        assert!(h.app.menu.props.as_ref().is_some_and(|(title, _)| title == "2 placements"));
+        // One placement again: its own card, with its position.
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }];
+        h.frames(2);
+        let (title, v) = h.app.menu.props.clone().unwrap();
+        assert!(title.starts_with("left") && v.get("placements").is_none() && v.get("placement").is_some(), "{title}: {v}");
+        // A placement with one inside it: nothing to measure, the window keeps what it shows.
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[1]] }, Sel::Occurrence { path: vec![made[1], made[2]] }];
+        h.frames(2);
+        assert!(h.app.menu.props.as_ref().is_some_and(|(title, _)| title.starts_with("left")));
+    }
+
     /// The card closed while it still measures stays closed: the next selection does not open
     /// Properties again (#24463).
     #[test]
@@ -1381,6 +1584,7 @@ mod tests {
     fn the_file_menu_browser_and_root_component_open_the_window() {
         let mut h = Harness::new();
         let items = crate::context_menu::entries(&h.app, &crate::context_menu::Target::Component { id: 0 });
+        assert!(find_item(&items, "ui.partProperties").is_none(), "the design's row keeps Design Properties");
         let item = items.iter().find(|i| i.id == "ui.designProperties").expect("root component menu item");
         assert_eq!(item.label, "Design Properties");
         crate::context_menu::run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
@@ -1395,6 +1599,57 @@ mod tests {
         h.step(&json!({"click": {"chevron": "Document Settings"}})).unwrap();
         h.step(&json!({"click": {"browser": "Design Properties"}})).unwrap();
         assert!(h.app.design_properties.is_some());
+    }
+
+    fn find_item<'a>(items: &'a [crate::ui_kit::Item], id: &str) -> Option<&'a crate::ui_kit::Item> {
+        items.iter().find_map(|item| if item.id == id { Some(item) } else { find_item(&item.children, id) })
+    }
+
+    /// #39114: a component's Browser menu opens its own part properties, the fields its Bill of
+    /// Materials row edits, and Design Properties says that it edits the whole design and names
+    /// the active component's own window.
+    #[test]
+    fn a_components_menu_opens_its_own_part_properties() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Plate"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        let id = h.app.session.doc.find_component("Plate").unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        h.app
+            .run(
+                "component.metadata.set",
+                json!({"component": "Plate", "part_number": "PL-100", "description": "Plate, 3 mm", "revision": "B", "material": "304, 2 mm", "finish": "Brushed"}),
+            )
+            .unwrap();
+
+        let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Component { id });
+        let item = find_item(&items, "ui.partProperties").expect("the component menu offers its part properties");
+        assert_eq!(item.label, "ui.part_properties", "the row names its message rather than English text");
+        crate::context_menu::run_item(&mut h.app, item, egui::Pos2::ZERO);
+        let d = h.app.design_properties.as_ref().expect("the menu opens the window");
+        assert!(d.edits_component());
+        assert_eq!(d.target, super::Target::Component { id, name: "Plate".into() });
+        assert_eq!(d.opened, ["PL-100", "Plate, 3 mm", "B", "304, 2 mm", "Brushed"], "the fields of its Bill of Materials row, in its order");
+
+        h.frames(2);
+        for label in ["Part number", "Description", "Revision", "Material", "Finish"] {
+            assert!(h.widget(label).is_some(), "{label} is a field of the window");
+        }
+        let undo = h.app.session.undo.len();
+        h.app.design_properties.as_mut().unwrap().fields[4] = "Powder coat".into();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        let plate = h.app.session.doc.components.iter().find(|c| c.id == id).unwrap();
+        assert_eq!((plate.metadata.part_number(), plate.metadata.text("finish")), (Some("PL-100"), Some("Powder coat")));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one component.metadata.set, one undo step");
+        assert_eq!(h.app.session.doc.metadata.part_number(), None, "the design's own properties stay untouched");
+
+        h.app.run("component.activate", json!({"component": id})).unwrap();
+        super::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget(tr!("ui.design_properties.whole_design")).is_some());
+        let hint = tr!("ui.design_properties.active_component", name = "Plate");
+        assert!(h.widget(&hint).is_some(), "the design window names the active component's own properties: {hint}");
     }
 
     /// The window lists a material and a finish, so a single-part design can carry them; OK sets them
@@ -1508,6 +1763,71 @@ mod tests {
         assert_eq!(h.app.session.doc.metadata.text("finish"), Some(stored.as_str()));
     }
 
+    /// #36066: a finish typed in the field joins the user's own list, at the top of the Finish menu
+    /// of every design, where it is moved and removed. The list stays open meanwhile.
+    #[test]
+    fn a_users_own_finishes_are_added_moved_and_removed_in_the_list() {
+        let click = |h: &mut Harness, handle: &str| {
+            h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+            h.frames(2);
+        };
+        let open_list = |h: &mut Harness| {
+            h.step(&json!({"widget": "Choose"})).unwrap();
+            h.frames(2);
+        };
+        let own = |h: &Harness| h.app.preferences.own_finishes.clone();
+        let mut h = Harness::new();
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+        open_list(&mut h);
+        click(&mut h, "finish:own_add");
+        assert!(own(&h).is_empty(), "nothing typed, nothing to add");
+        h.step(&json!({"key": "Escape"})).unwrap();
+
+        for typed in ["BRUT", " ZINGAGE ", "ZINGAGE", "PEINT. RAL9001", "Mill finish"] {
+            let field = solidcraft_ui_registry::rect_of("dialog:widget:Finish").unwrap().center();
+            h.step(&json!({"click": [field.x, field.y]})).unwrap();
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&json!({"text": typed})).unwrap();
+            h.frames(2);
+            open_list(&mut h);
+            click(&mut h, "finish:own_add");
+            assert!(h.widget("Powder coat, RAL 9005, matt").is_some(), "the list stays open");
+            h.step(&json!({"key": "Escape"})).unwrap();
+            h.frames(2);
+        }
+        assert_eq!(own(&h), ["BRUT", "ZINGAGE", "PEINT. RAL9001"], "each once, and no common finish");
+
+        open_list(&mut h);
+        click(&mut h, "finish:own_up:2");
+        assert_eq!(own(&h), ["BRUT", "PEINT. RAL9001", "ZINGAGE"]);
+        click(&mut h, "finish:own_down:0");
+        assert_eq!(own(&h), ["PEINT. RAL9001", "BRUT", "ZINGAGE"]);
+        click(&mut h, "finish:own_up:0");
+        click(&mut h, "finish:own_down:2");
+        assert_eq!(own(&h), ["PEINT. RAL9001", "BRUT", "ZINGAGE"], "the ends stay");
+        click(&mut h, "finish:own_remove:1");
+        assert_eq!(own(&h), ["PEINT. RAL9001", "ZINGAGE"]);
+
+        // A pick fills the field in, and is the design's finish once OK is pressed.
+        click(&mut h, "dialog:Finish:ZINGAGE");
+        assert!(h.widget("Powder coat, RAL 9005, matt").is_none(), "a pick closes the list");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some("ZINGAGE"));
+        assert_eq!(h.app.session.undo.len(), 1, "the list itself is the user's, not the design's");
+
+        // A right-to-left finish is listed in display order, like the common ones, and stored as typed.
+        let hebrew = "ציפוי אבץ כחול";
+        h.app.preferences.own_finishes.push(hebrew.into());
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+        open_list(&mut h);
+        assert!(h.widget(&solidcraft_ui_text::bidi::visual(hebrew)).is_some());
+        click(&mut h, &format!("dialog:Finish:{hebrew}"));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some(hebrew));
+    }
+
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each
     /// cell, as the label and the cell's place.
     #[test]
@@ -1567,5 +1887,56 @@ mod tests {
         let unmeasured = tr!("ui.properties.unmeasured", bodies = &named);
         assert!(h.widget(&unmeasured).is_some(), "{unmeasured}");
         assert!(h.widget(&d(summary)).is_none(), "the list already says it");
+    }
+
+    /// The window holds the text of the design it opened on, and OK writes what was changed into the
+    /// design shown. So it goes when another design takes the tab: opened by a program, or by the
+    /// user into a blank tab.
+    #[test]
+    fn the_window_goes_when_another_design_takes_the_tab() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("document.metadata.set", json!({"values": {"part_number": "PN-B"}})).unwrap();
+        let other = h.dir.join("other.sc").to_string_lossy().into_owned();
+        h.app.run("file.save_as", json!({"path": other})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("document.metadata.set", json!({"values": {"part_number": "PN-A"}})).unwrap();
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert!(h.app.design_properties.is_some());
+        assert_eq!(h.call("engine.execute", json!({"command": "doc.open", "params": {"path": other}}))["ok"], true);
+        h.frames(2);
+        // Type on and press OK, as the person would if the window had stayed.
+        if let Some(d) = h.app.design_properties.as_mut() {
+            d.fields[1].push_str("-rev2");
+        }
+        h.frames(2);
+        let _ = h.step(&json!({"widget": "OK"}));
+        h.frames(2);
+        assert_eq!(h.app.session.doc.metadata.part_number(), Some("PN-B"), "nothing typed for the design before");
+        assert!(h.app.design_properties.is_none(), "the window went with its design");
+
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert_eq!(h.call("engine.execute", json!({"command": "file.new"}))["ok"], true);
+        h.frames(2);
+        assert!(h.app.design_properties.is_none(), "file.new in the tab");
+
+        // A file opened by the person takes the blank tab's place.
+        h.app.start("document.metadata");
+        h.frames(2);
+        h.app.open_chosen_file(&other);
+        h.settle();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.metadata.part_number(), Some("PN-B"), "the file took the blank tab");
+        assert!(h.app.design_properties.is_none(), "the blank design's window went with it");
+
+        // Closing the only tab puts a blank design in it.
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 1);
+        crate::documents::close(&mut h.app, 0, true);
+        h.frames(2);
+        assert!(h.app.design_properties.is_none(), "the closed design's window went with it");
     }
 }
